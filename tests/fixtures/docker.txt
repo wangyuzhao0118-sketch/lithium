@@ -1,0 +1,8 @@
+CLI docker
+3f2a9c1b7e4d5a6b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d	postgres	postgres:16	running	Up 3 days (healthy)	127.0.0.1:5432->5432/tcp	3 days ago
+9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b	old-job	python:3.12-slim	exited	Exited (0) 2 weeks ago		2 weeks ago
+1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d	jellyfin	jellyfin/jellyfin:latest	running	Up 2 weeks	0.0.0.0:8096->8096/tcp, :::8096->8096/tcp, 0.0.0.0:8920->8920/tcp	2 weeks ago
+5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f	watchtower	containrrr/watchtower	created	Created		5 minutes ago
+@@
+1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d	12.50%	512.3MiB / 15.53GiB	3.10%	1.2GB / 3.4GB	56MB / 0B
+3f2a9c1b7e4d	0.35%	48.1MiB / 15.53GiB	0.30%	12kB / 8kB	4.1MB / 120MB

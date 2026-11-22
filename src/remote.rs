@@ -96,13 +96,87 @@ const DF_ALL: &str = "df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x e
 
 pub const STATS_CMD: &str = "head -1 /proc/stat; echo @@; cat /proc/meminfo; echo @@; cat /proc/loadavg; echo @@; \
 cat /proc/uptime; echo @@; df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null; echo @@; \
-cat /proc/net/dev; echo @@; hostname; uname -sr; nproc";
+cat /proc/net/dev; echo @@; hostname; uname -sr; nproc; echo @@; \
+command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,uuid \
+--format=csv,noheader,nounits 2>/dev/null; echo @@; \
+command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory,process_name --format=csv,noheader,nounits 2>/dev/null; true";
 
 #[derive(Clone, Default)]
 pub struct Disk {
     pub mount: String,
     pub total: u64,
     pub used: u64,
+}
+
+/// 一张 NVIDIA 显卡；读不到的值（N/A、Not Supported）为 None
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Gpu {
+    pub index: u32,
+    pub name: String,
+    pub util: Option<f32>,
+    pub mem_used: Option<u64>,
+    pub mem_total: Option<u64>,
+    pub temp: Option<f32>,
+    pub power: Option<f32>,
+    pub power_limit: Option<f32>,
+    pub fan: Option<f32>,
+    pub uuid: String,
+}
+
+/// 占用显卡的进程
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct GpuProc {
+    pub uuid: String,
+    pub pid: u32,
+    pub mem: u64,
+    pub name: String,
+}
+
+fn num(s: &str) -> Option<f32> {
+    s.trim().parse().ok()
+}
+
+/// 解析 nvidia-smi --query-gpu 的 csv（显存单位 MiB）
+pub fn parse_gpus(s: &str) -> Vec<Gpu> {
+    s.lines()
+        .filter_map(|l| {
+            let p: Vec<&str> = l.split(", ").collect();
+            if p.len() < 10 {
+                return None;
+            }
+            let mib = |x: &str| x.trim().parse::<u64>().ok().map(|v| v * 1024 * 1024);
+            Some(Gpu {
+                index: p[0].trim().parse().ok()?,
+                name: p[1].trim().to_string(),
+                util: num(p[2]),
+                mem_used: mib(p[3]),
+                mem_total: mib(p[4]),
+                temp: num(p[5]),
+                power: num(p[6]),
+                power_limit: num(p[7]),
+                fan: num(p[8]),
+                uuid: p[9].trim().to_string(),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_gpu_procs(s: &str) -> Vec<GpuProc> {
+    s.lines()
+        .filter_map(|l| {
+            let p: Vec<&str> = l.splitn(4, ',').collect();
+            if p.len() < 4 {
+                return None;
+            }
+            let name = p[3].trim();
+            Some(GpuProc {
+                uuid: p[0].trim().to_string(),
+                pid: p[1].trim().parse().ok()?,
+                mem: p[2].trim().parse::<u64>().unwrap_or(0) * 1024 * 1024,
+                name: name.rsplit('/').next().unwrap_or(name).to_string(),
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Default)]
@@ -121,6 +195,8 @@ pub struct RawStats {
     pub hostname: String,
     pub kernel: String,
     pub cores: u32,
+    pub gpus: Vec<Gpu>,
+    pub gpu_procs: Vec<GpuProc>,
 }
 
 pub fn parse_stats(s: &str) -> Result<RawStats, String> {
@@ -165,6 +241,8 @@ pub fn parse_stats(s: &str) -> Result<RawStats, String> {
     r.hostname = tail.next().unwrap_or("").to_string();
     r.kernel = tail.next().unwrap_or("").to_string();
     r.cores = tail.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+    r.gpus = sec.get(7).map(|x| parse_gpus(x)).unwrap_or_default();
+    r.gpu_procs = sec.get(8).map(|x| parse_gpu_procs(x)).unwrap_or_default();
     Ok(r)
 }
 
@@ -473,6 +551,18 @@ mod tests {
         assert_eq!(r.disks[2].mount, "/data");
         assert!((r.load[0] - 0.42).abs() < 1e-6);
         assert!(r.rx > 0 && r.cpu_total > r.cpu_idle);
+    }
+
+    #[test]
+    fn gpus() {
+        let g = parse_gpus("0, NVIDIA GeForce RTX 4080, 100, 15325, 16376, 71, 276.43, 320.00, 50, GPU-f459\n1, Tesla T4, 0, 0, 15360, 34, [N/A], 70.00, [Not Supported], GPU-aa\n");
+        assert_eq!(g.len(), 2);
+        assert_eq!((g[0].util, g[0].mem_used, g[0].temp), (Some(100.0), Some(15325 * 1024 * 1024), Some(71.0)));
+        assert_eq!((g[1].power, g[1].fan, g[1].name.as_str()), (None, None, "Tesla T4"));
+        let p = parse_gpu_procs("GPU-f459, 1024267, 15272, /home/u/ComfyUI/venv/bin/python\n");
+        assert_eq!((p[0].pid, p[0].name.as_str(), p[0].mem), (1024267, "python", 15272 * 1024 * 1024));
+        // 没有显卡的服务器：旧格式的输出也能解析
+        assert!(parse_stats(include_str!("../tests/fixtures/stats.txt")).unwrap().gpus.is_empty());
     }
 
     #[test]

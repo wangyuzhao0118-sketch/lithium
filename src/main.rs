@@ -1,3 +1,4 @@
+mod docker;
 mod forward;
 mod input;
 mod media;
@@ -19,6 +20,7 @@ use gpui::{
 };
 
 use input::{InputEvent, TextInput};
+use docker::{Container, DockerList};
 use forward::Forward;
 use player::VideoView;
 use transfer::{TransferDone, Transfers};
@@ -35,17 +37,19 @@ enum Tab {
     Overview,
     Processes,
     Services,
+    Docker,
     Files,
     Ports,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [Tab::Overview, Tab::Processes, Tab::Services, Tab::Files, Tab::Ports];
+    const ALL: [Tab; 6] = [Tab::Overview, Tab::Processes, Tab::Services, Tab::Docker, Tab::Files, Tab::Ports];
     fn label(self) -> &'static str {
         match self {
             Tab::Overview => "概览",
             Tab::Processes => "进程",
             Tab::Services => "服务",
+            Tab::Docker => "容器",
             Tab::Files => "文件",
             Tab::Ports => "端口转发",
         }
@@ -55,6 +59,7 @@ impl Tab {
             Tab::Overview => "◔",
             Tab::Processes => "≡",
             Tab::Services => "⚙",
+            Tab::Docker => "◫",
             Tab::Files => "▤",
             Tab::Ports => "⇄",
         }
@@ -64,6 +69,7 @@ impl Tab {
             Tab::Overview => "overview",
             Tab::Processes => "processes",
             Tab::Services => "services",
+            Tab::Docker => "docker",
             Tab::Files => "files",
             Tab::Ports => "ports",
         }
@@ -136,6 +142,7 @@ struct Dialog {
 struct Searches {
     procs: Entity<TextInput>,
     services: Entity<TextInput>,
+    docker: Entity<TextInput>,
     files: Entity<TextInput>,
 }
 
@@ -157,6 +164,21 @@ enum SvcFilter {
     All,
     Running,
     Failed,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DockerFilter {
+    All,
+    Running,
+    Stopped,
+}
+
+/// 定时刷新执行的是哪种命令
+#[derive(Clone, Copy, PartialEq)]
+enum Poll {
+    Stats,
+    Ps,
+    Docker,
 }
 
 #[derive(Default)]
@@ -198,6 +220,11 @@ struct Session {
     du_busy: Option<String>,
     /// None 未读取；Some(None) 服务器上没有 ss
     listens: Option<Option<Vec<forward::Listen>>>,
+    gpu_hist: HashMap<u32, VecDeque<f32>>,
+    docker: Option<DockerList>,
+    docker_filter: DockerFilter,
+    sel_container: Option<String>,
+    docker_logs: Option<String>,
 }
 
 impl Session {
@@ -249,10 +276,11 @@ impl SshDesk {
         let search = Searches {
             procs: cx.new(|cx| TextInput::new("搜索名称 / 命令 / 用户 / PID", cx)),
             services: cx.new(|cx| TextInput::new("搜索服务", cx)),
+            docker: cx.new(|cx| TextInput::new("搜索名称 / 镜像", cx)),
             files: cx.new(|cx| TextInput::new("过滤当前目录", cx)),
         };
         // 输入即过滤；Esc 先清空，再按一次回到终端
-        let subs = [&search.procs, &search.services, &search.files]
+        let subs = [&search.procs, &search.services, &search.docker, &search.files]
             .into_iter()
             .map(|input| {
                 cx.subscribe_in(input, window, |this, input, ev: &InputEvent, window, cx| match ev {
@@ -328,6 +356,7 @@ impl SshDesk {
             Tab::Processes => &self.search.procs,
             Tab::Services => &self.search.services,
             Tab::Files => &self.search.files,
+            Tab::Docker => &self.search.docker,
             Tab::Overview | Tab::Ports => return,
         };
         if self.session().is_some() {
@@ -406,6 +435,11 @@ impl SshDesk {
                     du: None,
                     du_busy: None,
                     listens: None,
+                    gpu_hist: HashMap::new(),
+                    docker: None,
+                    docker_filter: DockerFilter::All,
+                    sel_container: None,
+                    docker_logs: None,
                 },
             );
         }
@@ -509,13 +543,13 @@ impl SshDesk {
             return;
         }
         // 未连接时也要定期尝试，以便在终端登录完成后自动连上
-        let cmd = match tab {
-            Tab::Processes if s.connected => remote::PS_CMD.to_string(),
-            Tab::Overview | Tab::Processes => remote::STATS_CMD.to_string(),
-            _ if !s.connected => remote::STATS_CMD.to_string(),
+        let (kind, cmd) = match tab {
+            Tab::Processes if s.connected => (Poll::Ps, remote::PS_CMD.to_string()),
+            Tab::Docker if s.connected => (Poll::Docker, docker::list_cmd()),
+            Tab::Overview | Tab::Processes => (Poll::Stats, remote::STATS_CMD.to_string()),
+            _ if !s.connected => (Poll::Stats, remote::STATS_CMD.to_string()),
             _ => return,
         };
-        let is_ps = cmd == remote::PS_CMD;
         s.busy = true;
         self.run(false, cmd, cx, Box::new(move |app, host, res, cx| {
             let Some(s) = app.sessions.get_mut(host) else { return };
@@ -525,14 +559,16 @@ impl SshDesk {
                     let was = s.connected;
                     s.connected = true;
                     s.error = None;
-                    if is_ps {
-                        s.procs = remote::parse_ps(&out);
-                        sort_procs(&mut s.procs, s.proc_sort);
-                    } else {
-                        match remote::parse_stats(&out) {
+                    match kind {
+                        Poll::Ps => {
+                            s.procs = remote::parse_ps(&out);
+                            sort_procs(&mut s.procs, s.proc_sort);
+                        }
+                        Poll::Docker => s.docker = Some(docker::parse_list(&out)),
+                        Poll::Stats => match remote::parse_stats(&out) {
                             Ok(raw) => update_stats(s, raw),
                             Err(e) => s.error = Some(e),
-                        }
+                        },
                     }
                     if !was && app.current.as_deref() == Some(host) {
                         app.on_tab_enter(cx);
@@ -802,6 +838,82 @@ impl SshDesk {
         cx.notify();
     }
 
+    // ---------------------------------------------------------------- 容器
+
+    fn docker_cli(&self) -> Option<String> {
+        match self.session()?.docker.as_ref()? {
+            DockerList::Ok { cli, .. } => Some(cli.clone()),
+            _ => None,
+        }
+    }
+
+    fn selected_container(&self) -> Option<Container> {
+        let s = self.session()?;
+        let id = s.sel_container.as_ref()?;
+        match s.docker.as_ref()? {
+            DockerList::Ok { containers, .. } => containers.iter().find(|c| &c.id == id).cloned(),
+            _ => None,
+        }
+    }
+
+    fn load_container_logs(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(cli) = self.docker_cli() else { return };
+        if !docker::valid_ref(&id) {
+            return;
+        }
+        self.run(false, docker::logs_cmd(&cli, &id), cx, Box::new(move |app, host, res, _| {
+            if let Some(s) = app.sessions.get_mut(host) {
+                if s.sel_container.as_deref() == Some(&id) {
+                    s.docker_logs = Some(res.unwrap_or_else(|e| e));
+                }
+            }
+        }));
+    }
+
+    fn container_action(&mut self, action: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(cli), Some(c)) = (self.docker_cli(), self.selected_container()) else { return };
+        if !docker::valid_ref(&c.id) {
+            return;
+        }
+        let label = match action {
+            "start" => "启动",
+            "stop" => "停止",
+            "restart" => "重启",
+            "rm" => "删除",
+            _ => action,
+        };
+        let go = move |app: &mut SshDesk, cx: &mut Context<SshDesk>| {
+            app.notify_user(format!("正在{label} {}…", c.name), false);
+            let (id, name) = (c.id.clone(), c.name.clone());
+            app.run(false, docker::action_cmd(&cli, action, &c.id), cx, Box::new(move |app, _, res, cx| {
+                match res {
+                    Ok(_) => app.notify_user(format!("{name}：已{label}"), false),
+                    Err(e) => app.notify_user(format!("{name}：{e}"), true),
+                }
+                if action == "rm" {
+                    if let Some(s) = app.session_mut() {
+                        s.sel_container = None;
+                    }
+                } else {
+                    app.load_container_logs(id, cx);
+                }
+                app.tick(cx);
+            }));
+        };
+        if matches!(action, "stop" | "restart" | "rm") {
+            let detail = (action == "rm").then_some("容器会被删除（镜像和数据卷保留），此操作不可恢复。");
+            let rx = window.prompt(PromptLevel::Warning, &format!("确定{label}容器「{}」？", self.selected_container().map(|c| c.name).unwrap_or_default()), detail, &[label, "取消"], cx);
+            cx.spawn(async move |this, cx| {
+                if rx.await == Ok(0) {
+                    this.update(cx, |app, cx| go(app, cx)).ok();
+                }
+            })
+            .detach();
+        } else {
+            go(self, cx);
+        }
+    }
+
     // ---------------------------------------------------------------- 端口转发
 
     fn load_listens(&mut self, cx: &mut Context<Self>) {
@@ -1011,6 +1123,7 @@ impl SshDesk {
         match self.tab {
             Tab::Services => self.load_services(cx),
             Tab::Ports => self.load_listens(cx),
+            Tab::Docker => self.tick(cx),
             Tab::Files => {
                 if let Some(cwd) = self.session().map(|s| s.cwd.clone()) {
                     self.load_dir(cwd, cx);
@@ -1040,6 +1153,9 @@ fn update_stats(s: &mut Session, raw: remote::RawStats) {
     }
     let mem_pct = pct(raw.mem_total.saturating_sub(raw.mem_avail), raw.mem_total);
     push(&mut s.mem_hist, mem_pct);
+    for g in &raw.gpus {
+        push(s.gpu_hist.entry(g.index).or_default(), g.util.unwrap_or(0.0));
+    }
     s.prev = Some((now, raw));
     s.stats = Some(st);
 }
@@ -1337,6 +1453,7 @@ impl SshDesk {
             Tab::Overview => self.render_overview(),
             Tab::Processes => self.render_processes(cx).into_any_element(),
             Tab::Services => self.render_services(cx).into_any_element(),
+            Tab::Docker => self.render_docker(cx).into_any_element(),
             Tab::Files => self.render_files(window, cx).into_any_element(),
             Tab::Ports => self.render_ports(cx).into_any_element(),
         }
@@ -1385,6 +1502,59 @@ impl SshDesk {
                         )))
                         .child(history(&s.mem_hist, theme::ok()))),
             )
+            .when(!r.gpus.is_empty(), |d| {
+                d.child(div().flex().flex_wrap().gap_4().children(r.gpus.iter().map(|g| {
+                    let util = g.util.unwrap_or(0.0);
+                    let mem_pct = match (g.mem_used, g.mem_total) {
+                        (Some(u), Some(t)) => pct(u, t),
+                        _ => 0.0,
+                    };
+                    let mut info = vec![];
+                    if let (Some(u), Some(t)) = (g.mem_used, g.mem_total) {
+                        info.push(format!("显存 {} / {}", fmt_bytes(u as f64), fmt_bytes(t as f64)));
+                    }
+                    if let Some(t) = g.temp {
+                        info.push(format!("{t:.0}°C"));
+                    }
+                    match (g.power, g.power_limit) {
+                        (Some(p), Some(l)) => info.push(format!("{p:.0} / {l:.0} W")),
+                        (Some(p), None) => info.push(format!("{p:.0} W")),
+                        _ => {}
+                    }
+                    if let Some(f) = g.fan {
+                        info.push(format!("风扇 {f:.0}%"));
+                    }
+                    let procs: Vec<&remote::GpuProc> = r.gpu_procs.iter().filter(|p| p.uuid == g.uuid).collect();
+                    let empty = VecDeque::new();
+                    let hist = s.gpu_hist.get(&g.index).unwrap_or(&empty);
+                    card().flex_1().min_w(px(320.))
+                        .child(label(format!("GPU {} · {}", g.index, g.name)))
+                        .child(div().flex().items_end().gap_4()
+                            .child(big(match g.util { Some(u) => format!("{u:.0}%"), None => "—".into() }))
+                            .child(div().pb_1().text_xs().text_color(theme::muted()).child(format!("显存 {mem_pct:.0}%")))
+                            .when_some(g.temp, |d, t| d.child(div().pb_1().text_xs()
+                                .text_color(if t >= 85.0 { theme::bad() } else if t >= 75.0 { theme::warn() } else { theme::muted() })
+                                .child(format!("{t:.0}°C")))))
+                        .child(div().mt_2().child(bar(util, theme::level(util))))
+                        .child(div().mt_1p5().child(bar(mem_pct, theme::level(mem_pct)).h(px(3.))))
+                        .child(sub(info.join(" · ")))
+                        .child(history(hist, theme::warn()))
+                        .when(!procs.is_empty(), |d| {
+                            d.child(div().mt_3().flex().flex_col().gap_1()
+                                .child(label("占用显卡的进程"))
+                                .children(procs.into_iter().map(|p| {
+                                    // 能在进程列表里找到的话显示完整命令行
+                                    let args = s.procs.iter().find(|x| x.pid == p.pid).map(|x| x.args.clone()).unwrap_or_default();
+                                    div().flex().gap_3().text_xs()
+                                        .child(cell(70.).font_family("Menlo").text_color(theme::muted()).child(p.pid.to_string()))
+                                        .child(cell(120.).text_color(theme::text()).child(p.name.clone()))
+                                        .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                            .font_family("Menlo").text_color(theme::faint()).child(args))
+                                        .child(div().flex_shrink_0().font_family("Menlo").text_color(theme::text()).child(fmt_bytes(p.mem as f64)))
+                                })))
+                        })
+                })))
+            })
             .child(
                 div().flex().flex_wrap().gap_4()
                     .child(card().flex_1().min_w(px(220.))
@@ -1614,6 +1784,191 @@ impl SshDesk {
                                     None => mono().text_color(theme::faint()).child("正在读取日志…"),
                                     Some(text) => mono().text_color(theme::muted()).flex().flex_col()
                                         .children(text.lines().rev().take(200).collect::<Vec<_>>().into_iter().rev().map(|l| div().whitespace_nowrap().child(l.to_string()))),
+                                }),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_docker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.session().unwrap();
+        let msg = |t: String| div().p_6().text_sm().text_color(theme::muted()).max_w(px(640.)).child(t).into_any_element();
+        let (cli, list) = match &s.docker {
+            None => return msg("正在读取容器列表…".into()),
+            Some(DockerList::NoDocker) => return msg("这台服务器上没有安装 Docker 或 Podman。".into()),
+            Some(DockerList::NoPermission(err)) => {
+                return div().p_6().flex().flex_col().gap_2().max_w(px(640.))
+                    .child(div().text_sm().text_color(theme::text()).child("当前用户没有权限访问 Docker"))
+                    .child(div().text_xs().text_color(theme::muted())
+                        .child("不在 docker 组里，也没有免密 sudo。可以在终端执行下面的命令把自己加入 docker 组，重新登录后生效；或者在终端里用 sudo 查看。"))
+                    .child(mono().p_2().rounded_md().bg(theme::term_bg()).text_color(theme::text()).child("sudo usermod -aG docker $USER"))
+                    .child(mono().text_color(theme::faint()).child(err.clone()))
+                    .child(div().flex().gap_2()
+                        .child(button("dk-group", "在终端中执行", true).on_click(cx.listener(|this, _, w, cx| {
+                            this.send_to_terminal("sudo usermod -aG docker $USER".into(), w, cx)
+                        })))
+                        .child(button("dk-sudo", "用 sudo 查看容器", true).on_click(cx.listener(|this, _, w, cx| {
+                            this.send_to_terminal("sudo docker ps -a".into(), w, cx)
+                        }))))
+                    .into_any_element();
+            }
+            Some(DockerList::Ok { cli, containers }) => (cli.clone(), containers),
+        };
+        let filter = s.docker_filter;
+        let q = self.query(&self.search.docker, cx);
+        let rows: Vec<&Container> = list
+            .iter()
+            .filter(|c| match filter {
+                DockerFilter::All => true,
+                DockerFilter::Running => c.state == "running",
+                DockerFilter::Stopped => c.state != "running",
+            })
+            .filter(|c| matches(&q, &[&c.name, &c.image, &c.id]))
+            .collect();
+        let running = list.iter().filter(|c| c.state == "running").count();
+        let selected = self.selected_container();
+        let chip = |id: &'static str, text: String, f: DockerFilter| {
+            let active = filter == f;
+            div().id(id).px_2p5().py(px(3.)).rounded_full().text_xs().cursor_pointer()
+                .text_color(if active { theme::text() } else { theme::muted() })
+                .when(active, |d| d.bg(theme::selected()))
+                .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+                .child(text)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(s) = this.session_mut() {
+                        s.docker_filter = f;
+                    }
+                    cx.notify();
+                }))
+        };
+        let state_color = |st: &str| match st {
+            "running" => theme::ok(),
+            "paused" | "restarting" => theme::warn(),
+            "dead" => theme::bad(),
+            _ => theme::faint(),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div().px_6().py_3().flex().items_center().gap_1()
+                    .child(chip("dk-all", format!("全部 {}", list.len()), DockerFilter::All))
+                    .child(chip("dk-run", format!("运行中 {running}"), DockerFilter::Running))
+                    .child(chip("dk-stop", format!("已停止 {}", list.len() - running), DockerFilter::Stopped))
+                    .child(div().ml_2().w(px(200.)).flex_shrink_0().child(self.search.docker.clone()))
+                    .child(div().flex_1().pl_2().text_xs().text_color(theme::faint()).whitespace_nowrap().overflow_hidden().text_ellipsis()
+                        .child(format!("通过 {} · 每 2 秒刷新", docker::terminal_cli(&cli))))
+                    .child(button("dk-refresh", "刷新", true).on_click(cx.listener(|this, _, _, cx| this.tick(cx)))),
+            )
+            .child(
+                div().mx_6().px_3().py_2().flex().gap_3().text_xs().text_color(theme::faint()).border_b_1().border_color(theme::border())
+                    .child(cell(170.).child("名称"))
+                    .child(cell(170.).child("镜像"))
+                    .child(cell(130.).child("状态"))
+                    .child(cell(60.).child("CPU"))
+                    .child(cell(70.).child("内存"))
+                    .child(div().flex_1().child("端口")),
+            )
+            .child(
+                div().id("dk-list").flex_1().overflow_y_scroll().px_6().pb_2()
+                    .when(rows.is_empty(), |d| d.child(div().p_3().text_xs().text_color(theme::faint())
+                        .child(if list.is_empty() { "没有容器" } else { "没有匹配的容器" })))
+                    .children(rows.into_iter().enumerate().map(|(i, c)| {
+                        let id = c.id.clone();
+                        let active = s.sel_container.as_deref() == Some(c.id.as_str());
+                        div()
+                            .id(("dk", i))
+                            .px_3()
+                            .py(px(5.))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(active, |d| d.bg(theme::selected()))
+                            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+                            .child(div().w(px(170.)).flex_shrink_0().flex().items_center().gap_2()
+                                .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(state_color(&c.state)))
+                                .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme::text()).child(c.name.clone())))
+                            .child(cell(170.).font_family("Menlo").text_color(theme::muted()).child(c.image.clone()))
+                            .child(cell(130.).text_color(theme::muted()).child(c.status.clone()))
+                            .child(cell(60.).font_family("Menlo").text_color(if c.cpu.unwrap_or(0.0) > 50.0 { theme::warn() } else { theme::text() })
+                                .child(c.cpu.map(|v| format!("{v:.1}%")).unwrap_or_default()))
+                            .child(cell(70.).font_family("Menlo").text_color(theme::muted())
+                                .child(c.mem.split('/').next().unwrap_or("").trim().to_string()))
+                            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family("Menlo").text_color(theme::faint())
+                                .child(c.ports.clone()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.session_mut() {
+                                    s.sel_container = Some(id.clone());
+                                    s.docker_logs = None;
+                                }
+                                this.load_container_logs(id.clone(), cx);
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .when_some(selected, |d, c| {
+                let running = c.state == "running";
+                let logs = s.docker_logs.clone();
+                let host = self.current.clone().unwrap_or_default();
+                let forwards: Vec<(u16, u16)> = self.forwards.iter().filter(|e| e.f.host == host).map(|e| (e.f.remote, e.f.local)).collect();
+                let (log_cmd, shell_cmd) = (
+                    format!("{} logs -f --tail 200 {}", docker::terminal_cli(&cli), c.id),
+                    docker::shell_cmd(&cli, &c.id),
+                );
+                d.child(
+                    div().h(px(300.)).flex_shrink_0().border_t_1().border_color(theme::border()).flex().flex_col()
+                        .child(
+                            div().px_6().pt_2().flex().items_center().gap_2()
+                                .child(div().flex_1().min_w(px(0.)).flex().flex_col()
+                                    .child(div().font_family("Menlo").text_sm().text_color(theme::text()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(c.name.clone()))
+                                    .child(div().text_xs().text_color(theme::faint()).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                        .child(format!("{} · {} · {}{}", c.image, c.status, &c.id[..c.id.len().min(12)],
+                                            if c.mem.is_empty() { String::new() } else { format!(" · 内存 {} · 网络 {} · 磁盘 {}", c.mem, c.net, c.block) }))))
+                                .when(running, |d| d
+                                    .child(button("dk-restart", "重启", true).on_click(cx.listener(|this, _, w, cx| this.container_action("restart", w, cx))))
+                                    .child(button("dk-stop1", "停止", true).text_color(theme::bad()).on_click(cx.listener(|this, _, w, cx| this.container_action("stop", w, cx)))))
+                                .when(!running, |d| d
+                                    .child(button("dk-start", "启动", true).on_click(cx.listener(|this, _, w, cx| this.container_action("start", w, cx))))
+                                    .child(button("dk-rm", "删除", true).text_color(theme::bad()).on_click(cx.listener(|this, _, w, cx| this.container_action("rm", w, cx))))),
+                        )
+                        .child(
+                            div().px_6().py_2().flex().flex_wrap().items_center().gap_2()
+                                .child(button("dk-logs", "在终端中跟踪日志", true).on_click(cx.listener(move |this, _, w, cx| this.send_to_terminal(log_cmd.clone(), w, cx))))
+                                .when(running, |d| d.child(button("dk-shell", "进入容器", true).on_click(cx.listener(move |this, _, w, cx| this.send_to_terminal(shell_cmd.clone(), w, cx)))))
+                                .child(button("dk-relog", "刷新日志", true).on_click(cx.listener({
+                                    let id = c.id.clone();
+                                    move |this, _, _, cx| this.load_container_logs(id.clone(), cx)
+                                })))
+                                // 发布到宿主机的端口可以直接转发到本机
+                                .children(docker::host_ports(&c.ports).into_iter().map(|port| {
+                                    let existing = forwards.iter().find(|(r, _)| *r == port).map(|(_, l)| *l);
+                                    let host = host.clone();
+                                    match existing {
+                                        Some(loc) => button(("dk-open", port as usize), format!("打开 localhost:{loc}"), true).text_color(theme::ok())
+                                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&format!("http://localhost:{loc}"))))
+                                            .into_any_element(),
+                                        None => button(("dk-fwd", port as usize), format!("转发 {port} 到本机"), true)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let f = Forward { host: host.clone(), local: forward::pick_local(port), target: "localhost".into(), remote: port };
+                                                this.add_forward(f, cx);
+                                            }))
+                                            .into_any_element(),
+                                    }
+                                })),
+                        )
+                        .child(
+                            div().id("dk-logs-view").flex_1().overflow_y_scroll().mx_6().mb_4().p_3().rounded_md().bg(theme::term_bg())
+                                .child(match logs {
+                                    None => mono().text_color(theme::faint()).child("正在读取日志…"),
+                                    Some(text) if text.trim().is_empty() => mono().text_color(theme::faint()).child("（没有日志）"),
+                                    Some(text) => mono().text_color(theme::muted()).flex().flex_col()
+                                        .children(text.lines().map(|l| div().whitespace_nowrap().child(l.to_string())).collect::<Vec<_>>()),
                                 }),
                         ),
                 )
@@ -2357,6 +2712,20 @@ fn selftest(host: &str) {
         Ok(r) => println!("stats ok ({:?}): host={} kernel={} cores={} mem={}/{} load={:?} disks={} rx={} up={}",
             t.elapsed(), r.hostname, r.kernel, r.cores, r.mem_avail, r.mem_total, r.load, r.disks.len(), r.rx, r.uptime),
         Err(e) => println!("stats err: {e}"),
+    }
+    match remote::run(host, remote::STATS_CMD).and_then(|o| remote::parse_stats(&o)) {
+        Ok(r) => {
+            for g in &r.gpus {
+                println!("gpu {}: {} util={:?} mem={:?}/{:?} temp={:?} power={:?}/{:?} fan={:?}", g.index, g.name, g.util, g.mem_used, g.mem_total, g.temp, g.power, g.power_limit, g.fan);
+            }
+            println!("gpu procs: {:?}", r.gpu_procs.iter().map(|p| (p.pid, &p.name, p.mem)).collect::<Vec<_>>());
+        }
+        Err(e) => println!("gpu err: {e}"),
+    }
+    let t2 = Instant::now();
+    match remote::run(host, &docker::list_cmd()) {
+        Ok(o) => println!("docker ({:?}): {:?}", t2.elapsed(), docker::parse_list(&o)),
+        Err(e) => println!("docker err: {e}"),
     }
     match remote::run(host, remote::PS_CMD) {
         Ok(o) => { let p = remote::parse_ps(&o); println!("ps ok: {} procs; first: {:?}", p.len(), p.first().map(|x| (&x.name, x.cpu, &x.args))); }

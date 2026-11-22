@@ -14,11 +14,12 @@ open "target/SSH Desk.app"
 
 - **服务器列表**：读取 `~/.ssh/config` 里的 `Host` 条目（支持 Include），左下角「编辑 SSH 配置」可直接修改。
 - **连接**：点击服务器后，右侧终端执行系统自带的 `ssh`，开启 ControlMaster 连接复用（`/tmp/sshdesk-*`）。密码、主机指纹确认都在终端里完成，之后后台的监控和管理命令都复用这条连接，不用再次认证。密钥 / ssh-agent 登录的服务器会直接连上。
-- **概览**：CPU、内存、Swap、负载、网速、磁盘、运行时长（读取 `/proc`，仅支持 Linux），每 2 秒刷新；CPU、内存和上下行网速都有最近 2 分钟的走势图。
+- **概览**：CPU、内存、Swap、负载、网速、磁盘、运行时长（读取 `/proc`，仅支持 Linux），每 2 秒刷新；CPU、内存和上下行网速都有最近 2 分钟的走势图。有 NVIDIA 显卡时（服务器上有 `nvidia-smi`）显示每张卡的利用率、显存、温度、功耗、风扇和走势图，以及占用显卡的进程。
 - **端口转发**：列出服务器上正在监听的端口和进程，一键转发到本机 localhost，再点「在浏览器打开」即可访问 ComfyUI、Jellyfin 这类网页服务；也可以手动输入（`8188`、`9000:8188` 或 `9000:10.0.0.5:80`）。转发直接加在已登录的 SSH 复用连接上（`ssh -O forward`），不用重新认证；会确认本地端口真的由这条连接在监听，被其他程序占用时会提示。转发列表保存在 `~/Library/Application Support/sshdesk/forwards`，下次连上服务器自动恢复，连接重建后也会自动补上。
 - **记住状态**：上次打开的服务器、功能页、侧栏开关、终端栏宽度保存在 `~/Library/Application Support/sshdesk/state`，下次启动自动恢复。
 - **进程**：按 CPU / 内存 / PID / 名称排序，可按名称、命令行、用户或 PID 搜索，选中后可发送 TERM / KILL。
 - **服务**：systemd 服务列表，可按全部 / 运行中 / 失败筛选，也可按名称或描述搜索；可以启动、停止、重启、设置开机自启，并查看最近日志。需要 root 或免密 sudo。
+- **容器**：Docker / Podman 容器列表，显示状态、CPU、内存、端口，可按全部 / 运行中 / 已停止筛选和搜索，每 2 秒刷新；选中后可以启动、停止、重启、删除，查看最近日志，在终端中跟踪日志（`logs -f`）或进入容器（`exec -it`）。发布到宿主机的端口可以一键转发到本机。当前用户不在 docker 组时会自动尝试免密 sudo，都不行时给出加入 docker 组的命令。
 - **文件**：面包屑导航，双击进入文件夹，双击视频 / 音频在右侧播放器里播放；可按名称过滤、显示 / 隐藏点文件；可以新建文件夹、重命名（不会覆盖同名文件）、上传、下载到 ~/Downloads、删除；可以直接把 Finder 里的文件拖进列表上传（拖到文件夹上就传进该文件夹）；「编辑」和「在终端中打开」会在右侧终端里执行 `$EDITOR` 或 `cd`。
 
 ## 右侧栏
@@ -41,4 +42,4 @@ open "target/SSH Desk.app"
 
 ## 测试
 
-`cargo test` 用 `tests/fixtures` 里的样例输出测试解析逻辑；`sshdesk --selftest 主机名` 对真实服务器跑一遍只读命令并打印解析结果；`sshdesk --selftest-player 主机名 远程路径` 不开窗口，边读边播几秒并打印解码结果（帧数、分辨率、跳转）。`sshdesk --selftest-transfer 主机名` 上传测试文件夹到服务器 /tmp 再下载回来逐字节比对，并测试取消；`sshdesk --selftest-forward 主机名 端口` 测试建立、访问和停止转发。`sshdesk 主机名 --play 远程路径` 启动后直接播放。
+`cargo test` 用 `tests/fixtures` 里的样例输出测试解析逻辑；`sshdesk --selftest 主机名` 对真实服务器跑一遍只读命令（含显卡和容器）并打印解析结果；`sshdesk --selftest-player 主机名 远程路径` 不开窗口，边读边播几秒并打印解码结果（帧数、分辨率、跳转）。`sshdesk --selftest-transfer 主机名` 上传测试文件夹到服务器 /tmp 再下载回来逐字节比对，并测试取消；`sshdesk --selftest-forward 主机名 端口` 测试建立、访问和停止转发。`sshdesk 主机名 --play 远程路径` 启动后直接播放。
