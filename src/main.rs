@@ -1,3 +1,4 @@
+mod anim;
 mod docker;
 mod forward;
 mod input;
@@ -16,7 +17,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, Focusable, FontWeight, Hsla, KeyBinding,
+    Animation, AnimationExt, AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, Focusable, FontWeight, Hsla, KeyBinding,
     FocusHandle, Menu, MenuItem, PathPromptOptions, PromptLevel, ScrollStrategy, SharedString, Stateful, Subscription, Task, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, size, uniform_list,
 };
@@ -35,6 +36,7 @@ actions!(files, [FileUp, FileDown, FileOpen, FileParent, FilePreview]);
 
 const TOPBAR_H: f32 = 40.0;
 const HIST: usize = 60;
+const LEFT_W: f32 = 232.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -241,10 +243,21 @@ impl Session {
 }
 
 struct Notice {
+    id: u64,
     text: String,
     is_error: bool,
     at: Instant,
 }
+
+impl Notice {
+    /// 显示多久（错误多留一会儿）
+    fn life(&self) -> Duration {
+        Duration::from_millis(if self.is_error { 6000 } else { 4000 })
+    }
+}
+
+/// 提示淡出时长
+const NOTICE_FADE: Duration = Duration::from_millis(300);
 
 struct SshDesk {
     hosts: Vec<String>,
@@ -253,6 +266,13 @@ struct SshDesk {
     tab: Tab,
     show_left: bool,
     show_right: bool,
+    /// 侧栏展开程度 0~1，跟着 show_left / show_right 做动画
+    left_t: anim::Tween,
+    right_t: anim::Tween,
+    notice_seq: u64,
+    /// 已经为哪条提示安排了淡出计时
+    notice_timer: u64,
+    fwd_checking: bool,
     right_w: f32,
     right_mode: RightMode,
     video: Entity<VideoView>,
@@ -330,6 +350,11 @@ impl SshDesk {
             tab: Tab::from_key(&saved.tab),
             show_left: saved.show_left,
             show_right: saved.show_right,
+            left_t: anim::Tween::new(if saved.show_left { 1.0 } else { 0.0 }, anim::PANEL).with_ease(anim::ease_in_out),
+            right_t: anim::Tween::new(if saved.show_right { 1.0 } else { 0.0 }, anim::PANEL).with_ease(anim::ease_in_out),
+            notice_seq: 0,
+            notice_timer: 0,
+            fwd_checking: false,
             right_w: saved.right_w.clamp(320.0, 1600.0),
             // 播放器不会自动恢复，所以不把右侧栏停在空的播放页上
             right_mode: match RightMode::from_key(&saved.right_mode) {
@@ -406,7 +431,8 @@ impl SshDesk {
     }
 
     fn notify_user(&mut self, text: impl Into<String>, is_error: bool) {
-        self.notice = Some(Notice { text: text.into(), is_error, at: Instant::now() });
+        self.notice_seq += 1;
+        self.notice = Some(Notice { id: self.notice_seq, text: text.into(), is_error, at: Instant::now() });
     }
 
     // ---------------------------------------------------------------- 远程调用
@@ -564,7 +590,7 @@ impl SshDesk {
         }
         self.check_forwards(cx);
         if let Some(n) = &self.notice {
-            if n.at.elapsed() > Duration::from_secs(4) {
+            if n.at.elapsed() > n.life() {
                 self.notice = None;
                 cx.notify();
             }
@@ -1016,17 +1042,34 @@ impl SshDesk {
 
     /// 定时检查：服务器连上后自动建立转发；转发断开（比如重新连接）后自动恢复
     fn check_forwards(&mut self, cx: &mut Context<Self>) {
+        // 检查本地端口要连一下 socket，放到后台，不占用界面线程
+        let active: Vec<u16> = self.forwards.iter().filter(|e| e.status == FwdStatus::Active).map(|e| e.f.local).collect();
+        if !active.is_empty() && !self.fwd_checking {
+            self.fwd_checking = true;
+            cx.spawn(async move |this, cx| {
+                let dead: Vec<u16> = cx
+                    .background_executor()
+                    .spawn(async move { active.into_iter().filter(|&p| !forward::alive(p)).collect() })
+                    .await;
+                this.update(cx, |app, cx| {
+                    app.fwd_checking = false;
+                    for e in app.forwards.iter_mut().filter(|e| e.status == FwdStatus::Active && dead.contains(&e.f.local)) {
+                        e.status = FwdStatus::Down("连接已断开，正在恢复…".into());
+                        e.last_try = None;
+                    }
+                    if !dead.is_empty() {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
         let mut retry = vec![];
         for e in &mut self.forwards {
             let connected = self.sessions.get(&e.f.host).is_some_and(|s| s.connected);
             match &e.status {
-                FwdStatus::Starting => {}
-                FwdStatus::Active => {
-                    if !forward::alive(e.f.local) {
-                        e.status = FwdStatus::Down("连接已断开，正在恢复…".into());
-                        e.last_try = None;
-                    }
-                }
+                FwdStatus::Starting | FwdStatus::Active => {}
                 FwdStatus::Waiting | FwdStatus::Down(_) => {
                     let due = e.last_try.is_none_or(|t| t.elapsed() > Duration::from_secs(15));
                     if connected && due {
@@ -1314,7 +1357,9 @@ fn button(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>, enabled
     }
 }
 
-fn bar(pct_v: f32, color: Hsla) -> gpui::Div {
+/// 进度条；`key` 相同的进度条在数值变化时平滑过渡
+fn bar(key: &str, pct_v: f32, color: Hsla) -> gpui::Div {
+    let pct_v = anim::smooth(key, pct_v.clamp(0.0, 100.0));
     div()
         .h(px(5.))
         .w_full()
@@ -1361,7 +1406,7 @@ impl SshDesk {
     fn render_left(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.current.clone();
         div()
-            .w(px(232.))
+            .w(px(LEFT_W))
             .flex_shrink_0()
             .h_full()
             .bg(theme::sidebar())
@@ -1477,7 +1522,8 @@ impl SshDesk {
             )
     }
 
-    fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `lt` 是左侧栏展开程度；收起时给红绿灯按钮让出位置
+    fn render_topbar(&self, lt: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.current {
             Some(h) => format!("{h}  ·  {}", self.tab.label()),
             None => "SSH Desk".into(),
@@ -1499,7 +1545,7 @@ impl SshDesk {
             .items_center()
             .gap_3()
             .px_4()
-            .when(!self.show_left, |d| d.pl(px(84.)))
+            .pl(px(16. + 68. * (1. - lt)))
             .border_b_1()
             .border_color(theme::border())
             .window_control_area(WindowControlArea::Drag)
@@ -1594,13 +1640,13 @@ impl SshDesk {
                     .child(card().flex_1().min_w(px(220.))
                         .child(label("CPU"))
                         .child(big(format!("{:.1}%", st.cpu_pct)))
-                        .child(div().mt_2().child(bar(st.cpu_pct, theme::level(st.cpu_pct))))
+                        .child(div().mt_2().child(bar("cpu", st.cpu_pct, theme::level(st.cpu_pct))))
                         .child(sub(format!("{} 核 · 负载 {:.2} / {:.2} / {:.2}", r.cores, r.load[0], r.load[1], r.load[2])))
                         .child(history(&s.cpu_hist, theme::accent())))
                     .child(card().flex_1().min_w(px(220.))
                         .child(label("内存"))
                         .child(big(format!("{mem_pct:.1}%")))
-                        .child(div().mt_2().child(bar(mem_pct, theme::level(mem_pct))))
+                        .child(div().mt_2().child(bar("mem", mem_pct, theme::level(mem_pct))))
                         .child(sub(format!(
                             "{} / {}{}",
                             fmt_bytes(mem_used as f64),
@@ -1646,8 +1692,8 @@ impl SshDesk {
                             .when_some(g.temp, |d, t| d.child(div().pb_1().text_xs()
                                 .text_color(if t >= 85.0 { theme::bad() } else if t >= 75.0 { theme::warn() } else { theme::muted() })
                                 .child(format!("{t:.0}°C")))))
-                        .child(div().mt_2().child(bar(util, theme::level(util))))
-                        .child(div().mt_1p5().child(bar(mem_pct, theme::level(mem_pct)).h(px(3.))))
+                        .child(div().mt_2().child(bar(&format!("gpu{}", g.index), util, theme::level(util))))
+                        .child(div().mt_1p5().child(bar(&format!("gpumem{}", g.index), mem_pct, theme::level(mem_pct)).h(px(3.))))
                         .child(sub(info.join(" · ")))
                         .child(history(hist, theme::warn()))
                         .when(!procs.is_empty(), |d| {
@@ -1696,7 +1742,7 @@ impl SshDesk {
                                 .child(mono().text_color(theme::text()).child(d.mount.clone()))
                                 .child(div().text_xs().text_color(theme::muted())
                                     .child(format!("{} / {} · {:.0}%", fmt_bytes(d.used as f64), fmt_bytes(d.total as f64), p))))
-                            .child(bar(p, theme::level(p)))
+                            .child(bar(&format!("disk{}", d.mount), p, theme::level(p)))
                     })),
             )
             .into_any_element()
@@ -2561,7 +2607,10 @@ impl SshDesk {
                         .child("⇥")
                         .on_click(cx.listener(|this, _, _, cx| { this.show_right = false; cx.notify(); }))),
             )
-            .child(match (mode, s) {
+            .child({
+                // 切换右侧栏内容或终端标签时淡入
+                let key = format!("right-{}-{}-{}", mode.key(), self.current.as_deref().unwrap_or(""), s.map_or(0, |s| s.active_term));
+                div().flex_1().min_h(px(0.)).flex().flex_col().child(match (mode, s) {
                 (RightMode::Video, _) => div().flex_1().min_h(px(0.)).child(self.video.clone()),
                 (RightMode::Transfer, _) => div().flex_1().min_h(px(0.)).child(self.transfers.clone()),
                 (RightMode::Preview, _) => div().flex_1().min_h(px(0.)).child(self.preview.clone()),
@@ -2569,6 +2618,8 @@ impl SshDesk {
                 (RightMode::Terminal, Some(s)) => div().flex_1().min_h(px(0.)).child(s.terminal().clone()),
                 (_, None) => div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint())
                     .child(if mode == RightMode::Disk { "选择服务器后在这里查看磁盘占用" } else { "选择服务器后在这里打开 SSH 终端" }),
+                })
+                .with_animation(gpui::ElementId::Name(key.into()), Animation::new(anim::FADE).with_easing(anim::ease_out), |d, t| d.opacity(t))
             })
     }
 
@@ -2619,7 +2670,7 @@ impl SshDesk {
                             .overflow_hidden().whitespace_nowrap().text_ellipsis().child(d.mount.clone()))
                         .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(theme::level(p)).child(format!("{p:.1}%"))))
                     .child(div().mt_2().h(px(10.)).w_full().rounded_full().bg(theme::track())
-                        .child(div().h_full().rounded_full().bg(theme::level(p)).w(gpui::relative((p / 100.0).clamp(0.0, 1.0)))))
+                        .child(div().h_full().rounded_full().bg(theme::level(p)).w(gpui::relative(anim::smooth(&format!("panel{}", d.mount), p.clamp(0.0, 100.0)) / 100.0))))
                     .child(div().mt_2().flex().gap_4().text_xs()
                         .child(div().text_color(theme::text()).child(format!("已用 {}", fmt_bytes(d.used as f64))))
                         .child(div().text_color(theme::ok()).child(format!("可用 {}", fmt_bytes(d.avail as f64))))
@@ -2649,7 +2700,7 @@ impl SshDesk {
                     .child(mono().text_color(theme::text()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(d.mount.clone()))
                     .child(div().flex_shrink_0().text_xs().text_color(theme::muted())
                         .child(format!("{} / {} · {p:.0}%", fmt_bytes(d.used as f64), fmt_bytes(d.total as f64)))))
-                .child(bar(p, theme::level(p)))
+                .child(bar(&format!("alldisk{}", d.mount), p, theme::level(p)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_tab(Tab::Files, cx);
                     this.load_dir(mount.clone(), cx);
@@ -2698,7 +2749,7 @@ impl SshDesk {
                                 .text_color(if is_dir { theme::text() } else { theme::muted() }).child(it.name.clone()))
                             .child(div().flex_1().min_w(px(40.)).h(px(6.)).rounded_full().bg(theme::track())
                                 .child(div().h_full().rounded_full().bg(if is_dir { theme::accent() } else { theme::muted() })
-                                    .w(gpui::relative(if max > 0 { it.size as f32 / max as f32 } else { 0.0 }))))
+                                    .w(gpui::relative(anim::smooth(&format!("du{}", it.name), if max > 0 { it.size as f32 / max as f32 } else { 0.0 })))))
                             .child(div().w(px(70.)).flex_shrink_0().text_right().font_family("Menlo").text_color(theme::text()).child(fmt_bytes(it.size as f64)))
                             .child(div().w(px(44.)).flex_shrink_0().text_right().font_family("Menlo").text_color(theme::faint()).child(format!("{share:.1}%")))
                             .when(is_dir, |d| d.on_click(cx.listener(move |this, _, _, cx| {
@@ -2740,6 +2791,48 @@ impl SshDesk {
 }
 
 impl SshDesk {
+    /// 底部提示：浮上来淡入，到时间后淡出
+    fn render_notice(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let n = self.notice.as_ref()?;
+        let age = n.at.elapsed();
+        let life = n.life();
+        if age >= life {
+            self.notice = None;
+            return None;
+        }
+        let fade_at = life - NOTICE_FADE;
+        let out = if age > fade_at {
+            anim::keep_going();
+            1.0 - (age - fade_at).as_secs_f32() / NOTICE_FADE.as_secs_f32()
+        } else {
+            // 到淡出时间时叫醒界面（这期间不需要每帧重绘）
+            if self.notice_timer != n.id {
+                self.notice_timer = n.id;
+                let wait = fade_at - age;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                })
+                .detach();
+            }
+            1.0
+        };
+        let id = n.id as usize;
+        Some(
+            div().absolute().bottom_4().left_6().right_6().flex().justify_center().child(
+                div().relative().px_4().py_2().rounded_lg().bg(theme::card()).border_1()
+                    .border_color(if n.is_error { theme::bad() } else { theme::border() })
+                    .text_xs().text_color(if n.is_error { theme::bad() } else { theme::text() })
+                    .shadow_lg()
+                    .child(n.text.clone())
+                    .with_animation(("notice", id), Animation::new(anim::PANEL).with_easing(anim::ease_out), move |d, t| {
+                        d.opacity(t.min(out)).top(px(10. * (1. - t) + 6. * (1. - out)))
+                    }),
+            )
+            .into_any_element(),
+        )
+    }
+
     fn render_dialog(&self, d: &Dialog, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, ok) = match &d.kind {
             DialogKind::NewFolder => ("新建文件夹".to_string(), "创建"),
@@ -2747,6 +2840,8 @@ impl SshDesk {
             DialogKind::Forward => ("添加端口转发".to_string(), "转发"),
         };
         let cwd = self.session().map(|s| s.cwd.clone()).unwrap_or_default();
+        // 每次打开对话框都是新的输入框，用它的 id 让动画重新开始
+        let seq = d.input.entity_id().as_u64() as usize;
         div()
             .id("dialog-backdrop")
             .absolute()
@@ -2784,14 +2879,59 @@ impl SshDesk {
                             .child(button("dlg-cancel", "取消", true).on_click(cx.listener(|this, _, w, cx| this.close_dialog(w, cx))))
                             .child(button("dlg-ok", ok, true).bg(theme::accent()).border_color(theme::accent()).text_color(theme::bg())
                                 .on_click(cx.listener(|this, _, w, cx| this.submit_dialog(w, cx)))),
-                    ),
+                    )
+                    // 对话框从稍低的位置浮上来
+                    .relative()
+                    .with_animation(("dialog-card", seq), Animation::new(anim::PANEL).with_easing(anim::ease_out), |d, t| d.top(px(14. * (1. - t)))),
             )
+            .with_animation(("dialog-fade", seq), Animation::new(anim::FADE).with_easing(anim::ease_out), |d, t| d.opacity(t))
     }
 }
 
 impl Render for SshDesk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let center = self.render_center(window, cx);
+        // 切换页面或服务器时内容淡入、轻微上浮
+        let page = gpui::ElementId::Name(format!("page-{}-{}", self.current.as_deref().unwrap_or(""), self.tab.key()).into());
+        let center = div()
+            .relative()
+            .size_full()
+            .child(center)
+            .with_animation(page, Animation::new(anim::FADE).with_easing(anim::ease_out), |d, t| d.opacity(t).top(px(6. * (1. - t))));
+
+        // 侧栏展开 / 收起
+        self.left_t.set(if self.show_left { 1.0 } else { 0.0 });
+        self.right_t.set(if self.show_right { 1.0 } else { 0.0 });
+        if self.left_t.running() || self.right_t.running() {
+            anim::keep_going();
+        }
+        let lt = self.left_t.value();
+        let rt = self.right_t.value();
+        let left = (lt > 0.001).then(|| {
+            if lt >= 1.0 {
+                self.render_left(cx).into_any_element()
+            } else {
+                // 动画中：外层宽度变化并裁剪，里面保持原宽度往左滑出，避免内容重新排版
+                div().w(px(LEFT_W * lt)).h_full().flex_shrink_0().overflow_hidden()
+                    .child(div().relative().left(px(-LEFT_W * (1. - lt))).h_full().child(self.render_left(cx)))
+                    .into_any_element()
+            }
+        });
+        let right = (rt > 0.001).then(|| {
+            if rt >= 1.0 {
+                self.render_right(cx).into_any_element()
+            } else {
+                // 终端保持原宽度，不会因为动画反复改变行列数
+                div().w(px(self.right_w * rt)).h_full().flex_shrink_0().overflow_hidden()
+                    .child(div().w(px(self.right_w)).h_full().child(self.render_right(cx)))
+                    .into_any_element()
+            }
+        });
+        let notice = self.render_notice(cx);
+        let dialog = self.dialog.as_ref().map(|dlg| self.render_dialog(dlg, cx).into_any_element());
+        if anim::frame_needed() {
+            window.request_animation_frame();
+        }
         div()
             .key_context("SshDesk")
             .on_action(cx.listener(|this, _: &ToggleLeft, _, cx| { this.show_left = !this.show_left; cx.notify(); }))
@@ -2840,7 +2980,7 @@ impl Render for SshDesk {
                         this.resizing = false;
                     } else {
                         let w = f32::from(window.viewport_size().width);
-                        let min_center = if this.show_left { 232.0 + 380.0 } else { 380.0 };
+                        let min_center = if this.show_left { LEFT_W + 380.0 } else { 380.0 };
                         this.right_w = (w - f32::from(ev.position.x)).clamp(320.0, (w - min_center).max(320.0));
                     }
                     cx.notify();
@@ -2858,24 +2998,14 @@ impl Render for SshDesk {
             .flex()
             .bg(theme::bg())
             .text_color(theme::text())
-            .when(self.show_left, |d| d.child(self.render_left(cx)))
+            .children(left)
             .child(
                 div().flex_1().min_w(px(0.)).h_full().flex().flex_col()
-                    .child(self.render_topbar(cx))
-                    .child(div().flex_1().min_h(px(0.)).relative().child(center).when_some(self.notice.as_ref(), |d, n| {
-                        d.child(
-                            div().absolute().bottom_4().left_6().right_6().flex().justify_center().child(
-                                div().px_4().py_2().rounded_lg().bg(theme::card()).border_1()
-                                    .border_color(if n.is_error { theme::bad() } else { theme::border() })
-                                    .text_xs().text_color(if n.is_error { theme::bad() } else { theme::text() })
-                                    .shadow_lg()
-                                    .child(n.text.clone()),
-                            ),
-                        )
-                    })),
+                    .child(self.render_topbar(lt, cx))
+                    .child(div().flex_1().min_h(px(0.)).relative().child(center).children(notice)),
             )
-            .when(self.show_right, |d| d.child(self.render_right(cx)))
-            .when_some(self.dialog.as_ref(), |d, dlg| d.child(self.render_dialog(dlg, cx)))
+            .children(right)
+            .children(dialog)
     }
 }
 

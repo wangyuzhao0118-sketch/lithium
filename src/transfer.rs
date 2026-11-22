@@ -429,7 +429,18 @@ fn small_button(id: (&'static str, usize), text: &'static str) -> gpui::Stateful
 }
 
 impl Render for Transfers {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let el = self.render_list(cx);
+        // 进度条在两次刷新之间平滑前进
+        if crate::anim::frame_needed() {
+            window.request_animation_frame();
+        }
+        el
+    }
+}
+
+impl Transfers {
+    fn render_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let active = self.active();
         let finished = self.items.len() - active;
         div()
@@ -527,11 +538,12 @@ impl Render for Transfers {
                             .child(div().font_family("Menlo").text_xs().text_color(theme::faint()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(route))
                             .when(matches!(t.state, State::Running | State::Done), |d| {
                                 d.child(div().h(px(4.)).w_full().rounded_full().bg(theme::track())
-                                    .child(div().h_full().rounded_full().bg(color).w(gpui::relative(frac))))
+                                    .child(div().h_full().rounded_full().bg(color).w(gpui::relative(crate::anim::smooth(&format!("xfer{id}"), frac * 100.0) / 100.0))))
                             })
                             .child(div().text_xs().text_color(status_color).child(status))
                     })),
             )
+            .into_any_element()
     }
 }
 
