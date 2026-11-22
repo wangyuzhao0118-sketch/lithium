@@ -1,0 +1,26 @@
+cpu  179531683272 0 59843894424 1256721781700 120 0 30 0 0 0
+@@
+MemTotal:       16314420 kB
+MemFree:         2214004 kB
+MemAvailable:    9123456 kB
+Buffers:          312000 kB
+SwapTotal:       4194300 kB
+SwapFree:        3994300 kB
+@@
+0.42 0.58 0.61 2/812 99321
+@@
+1234567.89 9876543.21
+@@
+Filesystem         1-blocks         Used    Available Capacity Mounted on
+/dev/nvme0n1p2 502468108288 312345678848 164567891968      66% /
+/dev/nvme0n1p1    535805952      6369280    529436672       2% /boot/efi
+/dev/sda1     3936832098304 3612345678848 124567891968      97% /data
+@@
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 99999999  100000    0    0    0     0          0         0 99999999  100000    0    0    0     0       0          0
+  eth0: 93356475687920 8000000    0    0    0     0          0         0 23339118829285 6000000    0    0    0     0       0          0
+@@
+myserver
+Linux 6.8.0-49-generic
+8

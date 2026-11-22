@@ -1,0 +1,17 @@
+cron.service                 loaded active   running Regular background program processing daemon
+docker.service               loaded active   running Docker Application Container Engine
+nginx.service                loaded active   running A high performance web server and a reverse proxy server
+postgresql@16-main.service   loaded active   running PostgreSQL Cluster 16-main
+backup-sync.service          loaded failed   failed  Nightly backup sync
+redis-server.service         loaded active   running Advanced key-value store
+ssh.service                  loaded active   running OpenBSD Secure Shell server
+ufw.service                  loaded inactive dead    Uncomplicated firewall
+@@
+cron.service                 enabled         enabled
+docker.service               enabled         enabled
+nginx.service                enabled         enabled
+postgresql@.service          enabled         enabled
+backup-sync.service          enabled         enabled
+redis-server.service         enabled         enabled
+ssh.service                  enabled         enabled
+ufw.service                  disabled        enabled

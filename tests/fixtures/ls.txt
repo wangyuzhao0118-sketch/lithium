@@ -1,0 +1,8 @@
+/home/alice
+d	d	4096	1731900000.1	drwxr-xr-x	projects
+d	d	4096	1731800000.1	drwx------	.ssh
+f	f	220	1700000000.0	-rw-r--r--	.bash_logout
+f	f	3771	1700000000.0	-rw-r--r--	.bashrc
+l	d	9	1731000000.0	lrwxrwxrwx	data
+f	f	104857600	1731950000.0	-rw-r--r--	backup 2024-11.tar.gz
+f	f	1832	1731960000.0	-rw-r--r--	docker-compose.yml

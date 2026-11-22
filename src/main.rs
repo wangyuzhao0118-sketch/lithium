@@ -1,0 +1,1818 @@
+mod input;
+mod remote;
+mod state;
+mod terminal;
+mod theme;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, App, Application, Bounds, ClickEvent, Context, Entity, Focusable, FontWeight, Hsla, KeyBinding,
+    Menu, MenuItem, PathPromptOptions, PromptLevel, SharedString, Stateful, Subscription, Task, TitlebarOptions,
+    Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, size,
+};
+
+use input::{InputEvent, TextInput};
+use remote::{FileEntry, Proc, Service, fmt_bytes, fmt_duration, fmt_time};
+use terminal::{TerminalEvent, TerminalView};
+
+actions!(sshdesk, [Quit, ToggleLeft, ToggleRight, Refresh, NewTerminal, CloseTerminal, NextTerminal, PrevTerminal, FocusSearch]);
+
+const TOPBAR_H: f32 = 40.0;
+const HIST: usize = 60;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Overview,
+    Processes,
+    Services,
+    Files,
+}
+
+impl Tab {
+    const ALL: [Tab; 4] = [Tab::Overview, Tab::Processes, Tab::Services, Tab::Files];
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Overview => "概览",
+            Tab::Processes => "进程",
+            Tab::Services => "服务",
+            Tab::Files => "文件",
+        }
+    }
+    fn icon(self) -> &'static str {
+        match self {
+            Tab::Overview => "◔",
+            Tab::Processes => "≡",
+            Tab::Services => "⚙",
+            Tab::Files => "▤",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Tab::Overview => "overview",
+            Tab::Processes => "processes",
+            Tab::Services => "services",
+            Tab::Files => "files",
+        }
+    }
+    fn from_key(k: &str) -> Tab {
+        Tab::ALL.into_iter().find(|t| t.key() == k).unwrap_or(Tab::Overview)
+    }
+}
+
+enum DialogKind {
+    NewFolder,
+    Rename(String),
+}
+
+struct Dialog {
+    kind: DialogKind,
+    input: Entity<TextInput>,
+    _sub: Subscription,
+}
+
+/// 搜索框：进程 / 服务 / 文件各一个
+struct Searches {
+    procs: Entity<TextInput>,
+    services: Entity<TextInput>,
+    files: Entity<TextInput>,
+}
+
+/// 不区分大小写的子串匹配
+fn matches(q: &str, fields: &[&str]) -> bool {
+    q.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(q))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ProcSort {
+    Cpu,
+    Mem,
+    Pid,
+    Name,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SvcFilter {
+    All,
+    Running,
+    Failed,
+}
+
+#[derive(Default)]
+struct Stats {
+    raw: remote::RawStats,
+    cpu_pct: f32,
+    rx_rate: f64,
+    tx_rate: f64,
+}
+
+struct Session {
+    terminals: Vec<Entity<TerminalView>>,
+    active_term: usize,
+    connected: bool,
+    error: Option<String>,
+    busy: bool,
+    stats: Option<Stats>,
+    prev: Option<(Instant, remote::RawStats)>,
+    cpu_hist: VecDeque<f32>,
+    mem_hist: VecDeque<f32>,
+    rx_hist: VecDeque<f32>,
+    tx_hist: VecDeque<f32>,
+    procs: Vec<Proc>,
+    proc_sort: ProcSort,
+    sel_pid: Option<u32>,
+    services: Option<Vec<Service>>,
+    svc_filter: SvcFilter,
+    sel_unit: Option<String>,
+    svc_logs: Option<String>,
+    cwd: String,
+    files: Vec<FileEntry>,
+    sel_file: Option<String>,
+    files_loaded: bool,
+}
+
+impl Session {
+    fn terminal(&self) -> &Entity<TerminalView> {
+        &self.terminals[self.active_term.min(self.terminals.len() - 1)]
+    }
+}
+
+struct Notice {
+    text: String,
+    is_error: bool,
+    at: Instant,
+}
+
+struct SshDesk {
+    hosts: Vec<String>,
+    sessions: HashMap<String, Session>,
+    current: Option<String>,
+    tab: Tab,
+    show_left: bool,
+    show_right: bool,
+    right_w: f32,
+    resizing: bool,
+    notice: Option<Notice>,
+    show_hidden: bool,
+    search: Searches,
+    dialog: Option<Dialog>,
+    saved: state::UiState,
+    _subs: Vec<Subscription>,
+    _poller: Task<()>,
+}
+
+type Done = Box<dyn FnOnce(&mut SshDesk, &str, Result<String, String>, &mut Context<SshDesk>)>;
+
+impl SshDesk {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let poller = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(2000)).await;
+                if this.update(cx, |app, cx| app.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let search = Searches {
+            procs: cx.new(|cx| TextInput::new("搜索名称 / 命令 / 用户 / PID", cx)),
+            services: cx.new(|cx| TextInput::new("搜索服务", cx)),
+            files: cx.new(|cx| TextInput::new("过滤当前目录", cx)),
+        };
+        // 输入即过滤；Esc 先清空，再按一次回到终端
+        let subs = [&search.procs, &search.services, &search.files]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe_in(input, window, |this, input, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::Changed => cx.notify(),
+                    InputEvent::Submit => {}
+                    InputEvent::Cancel => {
+                        if input.read(cx).text().is_empty() {
+                            this.focus_terminal(window, cx);
+                        } else {
+                            input.update(cx, |i, cx| i.set_text("", None, cx));
+                        }
+                    }
+                })
+            })
+            .collect();
+        let saved = state::UiState::load();
+        Self {
+            hosts: remote::load_hosts(),
+            sessions: HashMap::new(),
+            current: None,
+            tab: Tab::from_key(&saved.tab),
+            show_left: saved.show_left,
+            show_right: saved.show_right,
+            right_w: saved.right_w.clamp(320.0, 1600.0),
+            resizing: false,
+            notice: None,
+            show_hidden: saved.show_hidden,
+            search,
+            dialog: None,
+            saved,
+            _subs: subs,
+            _poller: poller,
+        }
+    }
+
+    fn ui_state(&self) -> state::UiState {
+        state::UiState {
+            host: self.current.clone(),
+            tab: self.tab.key().into(),
+            show_left: self.show_left,
+            show_right: self.show_right,
+            right_w: self.right_w,
+            show_hidden: self.show_hidden,
+        }
+    }
+
+    /// 状态有变化时写盘（在定时器里调用，代价很小）
+    fn save_state(&mut self) {
+        let st = self.ui_state();
+        if st != self.saved {
+            st.save();
+            self.saved = st;
+        }
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match self.tab {
+            Tab::Processes => &self.search.procs,
+            Tab::Services => &self.search.services,
+            Tab::Files => &self.search.files,
+            Tab::Overview => return,
+        };
+        if self.session().is_some() {
+            window.focus(&input.read(cx).focus_handle(cx));
+        }
+    }
+
+    fn query(&self, input: &Entity<TextInput>, cx: &App) -> String {
+        input.read(cx).text().trim().to_lowercase()
+    }
+
+    fn session(&self) -> Option<&Session> {
+        self.current.as_ref().and_then(|h| self.sessions.get(h))
+    }
+
+    fn session_mut(&mut self) -> Option<&mut Session> {
+        let h = self.current.clone()?;
+        self.sessions.get_mut(&h)
+    }
+
+    fn notify_user(&mut self, text: impl Into<String>, is_error: bool) {
+        self.notice = Some(Notice { text: text.into(), is_error, at: Instant::now() });
+    }
+
+    // ---------------------------------------------------------------- 远程调用
+
+    fn run(&mut self, privileged: bool, cmd: String, cx: &mut Context<Self>, done: Done) {
+        let Some(host) = self.current.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let h = host.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { if privileged { remote::run_privileged(&h, &cmd) } else { remote::run(&h, &cmd) } })
+                .await;
+            this.update(cx, |app, cx| {
+                done(app, &host, res, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn select_host(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sessions.contains_key(&host) {
+            let terminal = self.make_terminal(&host, cx);
+            self.sessions.insert(
+                host.clone(),
+                Session {
+                    terminals: vec![terminal],
+                    active_term: 0,
+                    connected: false,
+                    error: None,
+                    busy: false,
+                    stats: None,
+                    prev: None,
+                    cpu_hist: VecDeque::new(),
+                    mem_hist: VecDeque::new(),
+                    rx_hist: VecDeque::new(),
+                    tx_hist: VecDeque::new(),
+                    procs: vec![],
+                    proc_sort: ProcSort::Cpu,
+                    sel_pid: None,
+                    services: None,
+                    svc_filter: SvcFilter::All,
+                    sel_unit: None,
+                    svc_logs: None,
+                    cwd: "~".into(),
+                    files: vec![],
+                    sel_file: None,
+                    files_loaded: false,
+                },
+            );
+        }
+        self.current = Some(host.clone());
+        self.focus_terminal(window, cx);
+        self.tick(cx);
+        self.on_tab_enter(cx);
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- 终端标签
+
+    fn make_terminal(&mut self, host: &str, cx: &mut Context<Self>) -> Entity<TerminalView> {
+        let mut args = remote::mux_args();
+        args.push(host.to_string());
+        let terminal = cx.new(|cx| TerminalView::new("ssh", args, cx));
+        // 标题变化或会话结束时刷新标签栏
+        cx.subscribe(&terminal, |_, _, _: &TerminalEvent, cx| cx.notify()).detach();
+        terminal
+    }
+
+    fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = self.session() {
+            let fh = s.terminal().read(cx).focus_handle(cx);
+            window.focus(&fh);
+        }
+    }
+
+    fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.current.clone() else { return };
+        let t = self.make_terminal(&host, cx);
+        if let Some(s) = self.sessions.get_mut(&host) {
+            s.terminals.push(t);
+            s.active_term = s.terminals.len() - 1;
+        }
+        self.show_right = true;
+        self.focus_terminal(window, cx);
+        cx.notify();
+    }
+
+    fn close_terminal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut() else { return };
+        if s.terminals.len() <= 1 {
+            // 最后一个标签：重新连接而不是关闭
+            s.terminals[0].update(cx, |t, cx| t.restart(cx));
+        } else {
+            s.terminals.remove(ix);
+            if s.active_term >= ix && s.active_term > 0 {
+                s.active_term -= 1;
+            }
+        }
+        self.focus_terminal(window, cx);
+        cx.notify();
+    }
+
+    fn switch_terminal(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut() else { return };
+        let n = s.terminals.len() as isize;
+        s.active_term = ((s.active_term as isize + delta).rem_euclid(n)) as usize;
+        self.focus_terminal(window, cx);
+        cx.notify();
+    }
+
+    fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.on_tab_enter(cx);
+        self.tick(cx);
+        cx.notify();
+    }
+
+    fn on_tab_enter(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.session() else { return };
+        match self.tab {
+            Tab::Services if s.services.is_none() => self.load_services(cx),
+            Tab::Files if !s.files_loaded => {
+                let cwd = s.cwd.clone();
+                self.load_dir(cwd, cx)
+            }
+            _ => {}
+        }
+    }
+
+    /// 定时刷新：概览和进程页
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.save_state();
+        if let Some(n) = &self.notice {
+            if n.at.elapsed() > Duration::from_secs(4) {
+                self.notice = None;
+                cx.notify();
+            }
+        }
+        let tab = self.tab;
+        let Some(s) = self.session_mut() else { return };
+        if s.busy {
+            return;
+        }
+        // 未连接时也要定期尝试，以便在终端登录完成后自动连上
+        let cmd = match tab {
+            Tab::Processes if s.connected => remote::PS_CMD.to_string(),
+            Tab::Overview | Tab::Processes => remote::STATS_CMD.to_string(),
+            _ if !s.connected => remote::STATS_CMD.to_string(),
+            _ => return,
+        };
+        let is_ps = cmd == remote::PS_CMD;
+        s.busy = true;
+        self.run(false, cmd, cx, Box::new(move |app, host, res, cx| {
+            let Some(s) = app.sessions.get_mut(host) else { return };
+            s.busy = false;
+            match res {
+                Ok(out) => {
+                    let was = s.connected;
+                    s.connected = true;
+                    s.error = None;
+                    if is_ps {
+                        s.procs = remote::parse_ps(&out);
+                        sort_procs(&mut s.procs, s.proc_sort);
+                    } else {
+                        match remote::parse_stats(&out) {
+                            Ok(raw) => update_stats(s, raw),
+                            Err(e) => s.error = Some(e),
+                        }
+                    }
+                    if !was && app.current.as_deref() == Some(host) {
+                        app.on_tab_enter(cx);
+                    }
+                }
+                Err(e) => {
+                    s.connected = false;
+                    s.error = Some(e);
+                }
+            }
+        }));
+    }
+
+    // ---------------------------------------------------------------- 进程
+
+    fn kill_selected(&mut self, sig: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.session() else { return };
+        let Some(pid) = s.sel_pid else { return };
+        let name = s.procs.iter().find(|p| p.pid == pid).map(|p| p.name.clone()).unwrap_or_default();
+        let rx = window.prompt(
+            PromptLevel::Warning,
+            &format!("向进程 {pid}（{name}）发送 SIG{sig}？"),
+            None,
+            &["确定", "取消"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if rx.await != Ok(0) {
+                return;
+            }
+            this.update(cx, |app, cx| {
+                let cmd = format!("kill -{sig} {pid} 2>/dev/null || sudo -n kill -{sig} {pid}");
+                app.run(false, cmd, cx, Box::new(move |app, _, res, cx| {
+                    match res {
+                        Ok(_) => app.notify_user(format!("已向 {pid} 发送 SIG{sig}"), false),
+                        Err(e) => app.notify_user(format!("操作失败：{e}"), true),
+                    }
+                    app.tick(cx);
+                }));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ---------------------------------------------------------------- 服务
+
+    fn load_services(&mut self, cx: &mut Context<Self>) {
+        self.run(false, remote::SERVICES_CMD.into(), cx, Box::new(|app, host, res, _| {
+            let Some(s) = app.sessions.get_mut(host) else { return };
+            match res {
+                Ok(out) => s.services = Some(remote::parse_services(&out).unwrap_or_default()),
+                Err(e) => app.notify_user(format!("读取服务失败：{e}"), true),
+            }
+        }));
+    }
+
+    fn load_logs(&mut self, unit: String, cx: &mut Context<Self>) {
+        if !remote::valid_unit(&unit) {
+            return;
+        }
+        let cmd = format!("journalctl -u {unit} -n 200 --no-pager -o short-iso");
+        self.run(true, cmd, cx, Box::new(move |app, host, res, _| {
+            if let Some(s) = app.sessions.get_mut(host) {
+                if s.sel_unit.as_deref() == Some(&unit) {
+                    s.svc_logs = Some(res.unwrap_or_else(|e| e));
+                }
+            }
+        }));
+    }
+
+    fn service_action(&mut self, action: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(unit) = self.session().and_then(|s| s.sel_unit.clone()) else { return };
+        if !remote::valid_unit(&unit) {
+            return;
+        }
+        let go = move |app: &mut SshDesk, cx: &mut Context<SshDesk>| {
+            app.notify_user(format!("正在执行 {action} {unit}…"), false);
+            let u = unit.clone();
+            app.run(true, format!("systemctl {action} {unit}"), cx, Box::new(move |app, _, res, cx| {
+                match res {
+                    Ok(_) => app.notify_user(format!("{u}：{action} 完成"), false),
+                    Err(e) => app.notify_user(format!("{u}：{e}"), true),
+                }
+                app.load_services(cx);
+                app.load_logs(u, cx);
+            }));
+        };
+        if matches!(action, "stop" | "restart" | "disable") {
+            let rx = window.prompt(PromptLevel::Warning, &format!("确定对服务执行 {action}？"), None, &["确定", "取消"], cx);
+            cx.spawn(async move |this, cx| {
+                if rx.await == Ok(0) {
+                    this.update(cx, |app, cx| go(app, cx)).ok();
+                }
+            })
+            .detach();
+        } else {
+            go(self, cx);
+        }
+    }
+
+    // ---------------------------------------------------------------- 文件
+
+    fn load_dir(&mut self, path: String, cx: &mut Context<Self>) {
+        self.load_dir_select(path, None, cx);
+    }
+
+    /// 读取目录；`select` 为读取完成后要选中的文件名
+    fn load_dir_select(&mut self, path: String, select: Option<String>, cx: &mut Context<Self>) {
+        self.run(false, remote::list_cmd(&path), cx, Box::new(move |app, host, res, cx| {
+            let Some(s) = app.sessions.get_mut(host) else { return };
+            match res {
+                Ok(out) => {
+                    let (cwd, files) = remote::parse_ls(&out);
+                    let moved = s.cwd != cwd;
+                    s.cwd = cwd;
+                    s.sel_file = select.filter(|n| files.iter().any(|f| &f.name == n));
+                    s.files = files;
+                    s.files_loaded = true;
+                    // 换了目录就清空过滤条件
+                    if moved && app.current.as_deref() == Some(host) {
+                        app.search.files.update(cx, |i, cx| i.set_text("", None, cx));
+                    }
+                }
+                Err(e) => app.notify_user(format!("无法打开目录：{e}"), true),
+            }
+        }));
+    }
+
+    fn open_dialog(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| {
+            let mut i = TextInput::new("名称", cx);
+            if let DialogKind::Rename(name) = &kind {
+                // 默认只选中扩展名之前的部分，和 Finder 一样
+                let stem = match name.rfind('.') {
+                    Some(ix) if ix > 0 => ix,
+                    _ => name.len(),
+                };
+                i.set_text(name.clone(), Some(0..stem), cx);
+            }
+            i
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Submit => this.submit_dialog(window, cx),
+            InputEvent::Cancel => this.close_dialog(window, cx),
+            InputEvent::Changed => {}
+        });
+        window.focus(&input.read(cx).focus_handle(cx));
+        self.dialog = Some(Dialog { kind, input, _sub: sub });
+        cx.notify();
+    }
+
+    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.focus_terminal(window, cx);
+        cx.notify();
+    }
+
+    fn submit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &self.dialog else { return };
+        let name = d.input.read(cx).text().trim().to_string();
+        if let Err(e) = remote::valid_name(&name) {
+            self.notify_user(e, true);
+            cx.notify();
+            return;
+        }
+        let Some(cwd) = self.session().map(|s| s.cwd.clone()) else { return };
+        let target = remote::join(&cwd, &name);
+        let (cmd, ok_msg) = match &d.kind {
+            DialogKind::NewFolder => (format!("mkdir -- {}", remote::sh_quote(&target)), format!("已创建文件夹 {name}")),
+            DialogKind::Rename(old) if old == &name => {
+                self.close_dialog(window, cx);
+                return;
+            }
+            DialogKind::Rename(old) => (remote::rename_cmd(&remote::join(&cwd, old), &target), format!("已重命名为 {name}")),
+        };
+        self.close_dialog(window, cx);
+        self.run(false, cmd, cx, Box::new(move |app, _, res, cx| {
+            match res {
+                Ok(_) => app.notify_user(ok_msg, false),
+                Err(e) => app.notify_user(format!("操作失败：{e}"), true),
+            }
+            app.load_dir_select(cwd, Some(name), cx);
+        }));
+    }
+
+    fn selected_path(&self) -> Option<(String, bool)> {
+        let s = self.session()?;
+        let name = s.sel_file.as_ref()?;
+        let f = s.files.iter().find(|f| &f.name == name)?;
+        Some((remote::join(&s.cwd, name), f.is_dir))
+    }
+
+    fn download_selected(&mut self, cx: &mut Context<Self>) {
+        let (Some(host), Some((path, _))) = (self.current.clone(), self.selected_path()) else { return };
+        let dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
+        self.notify_user(format!("正在下载 {path}…"), false);
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { remote::download(&host, &path, &dir) }).await;
+            this.update(cx, |app, cx| {
+                match res {
+                    Ok(p) => {
+                        app.notify_user(format!("已下载到 {}", p.display()), false);
+                        cx.reveal_path(&p);
+                    }
+                    Err(e) => app.notify_user(format!("下载失败：{e}"), true),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn upload(&mut self, cx: &mut Context<Self>) {
+        let (Some(host), Some(cwd)) = (self.current.clone(), self.session().map(|s| s.cwd.clone())) else { return };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("上传".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            this.update(cx, |app, cx| {
+                app.notify_user(format!("正在上传 {} 项到 {cwd}…", paths.len()), false);
+                cx.notify();
+            })
+            .ok();
+            let dir = cwd.clone();
+            let res = cx.background_executor().spawn(async move { remote::upload(&host, &paths, &dir) }).await;
+            this.update(cx, |app, cx| {
+                match res {
+                    Ok(_) => app.notify_user("上传完成", false),
+                    Err(e) => app.notify_user(format!("上传失败：{e}"), true),
+                }
+                app.load_dir(cwd, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, is_dir)) = self.selected_path() else { return };
+        let detail = if is_dir { "将删除该文件夹及其中所有内容，此操作不可恢复。" } else { "此操作不可恢复。" };
+        let rx = window.prompt(PromptLevel::Critical, &format!("删除 {path}？"), Some(detail), &["删除", "取消"], cx);
+        cx.spawn(async move |this, cx| {
+            if rx.await != Ok(0) {
+                return;
+            }
+            this.update(cx, |app, cx| {
+                let cmd = format!("rm -rf -- {}", remote::sh_quote(&path));
+                app.run(false, cmd, cx, Box::new(|app, _, res, cx| {
+                    match res {
+                        Ok(_) => app.notify_user("已删除", false),
+                        Err(e) => app.notify_user(format!("删除失败：{e}"), true),
+                    }
+                    if let Some(cwd) = app.session().map(|s| s.cwd.clone()) {
+                        app.load_dir(cwd, cx);
+                    }
+                }));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 在右侧终端执行一条命令（cd 到目录 / 用 vim 打开文件）
+    fn send_to_terminal(&mut self, line: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.session() else { return };
+        let term = s.terminal().clone();
+        self.show_right = true;
+        term.update(cx, |t, cx| t.send_line(&line, cx));
+        let fh = term.read(cx).focus_handle(cx);
+        window.focus(&fh);
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.hosts = remote::load_hosts();
+        match self.tab {
+            Tab::Services => self.load_services(cx),
+            Tab::Files => {
+                if let Some(cwd) = self.session().map(|s| s.cwd.clone()) {
+                    self.load_dir(cwd, cx);
+                }
+            }
+            _ => self.tick(cx),
+        }
+        cx.notify();
+    }
+}
+
+fn update_stats(s: &mut Session, raw: remote::RawStats) {
+    let now = Instant::now();
+    let mut st = Stats { raw: raw.clone(), ..Default::default() };
+    if let Some((t, prev)) = &s.prev {
+        let dt = now.duration_since(*t).as_secs_f64().max(0.001);
+        let dtotal = raw.cpu_total.saturating_sub(prev.cpu_total) as f32;
+        let didle = raw.cpu_idle.saturating_sub(prev.cpu_idle) as f32;
+        st.cpu_pct = if dtotal > 0.0 { (1.0 - didle / dtotal) * 100.0 } else { 0.0 };
+        st.rx_rate = raw.rx.saturating_sub(prev.rx) as f64 / dt;
+        st.tx_rate = raw.tx.saturating_sub(prev.tx) as f64 / dt;
+        push(&mut s.cpu_hist, st.cpu_pct);
+        push(&mut s.rx_hist, st.rx_rate as f32);
+        push(&mut s.tx_hist, st.tx_rate as f32);
+    } else if let Some(old) = &s.stats {
+        st.cpu_pct = old.cpu_pct;
+    }
+    let mem_pct = pct(raw.mem_total.saturating_sub(raw.mem_avail), raw.mem_total);
+    push(&mut s.mem_hist, mem_pct);
+    s.prev = Some((now, raw));
+    s.stats = Some(st);
+}
+
+fn push(q: &mut VecDeque<f32>, v: f32) {
+    q.push_back(v);
+    while q.len() > HIST {
+        q.pop_front();
+    }
+}
+
+fn pct(used: u64, total: u64) -> f32 {
+    if total == 0 { 0.0 } else { used as f32 / total as f32 * 100.0 }
+}
+
+fn sort_procs(p: &mut [Proc], by: ProcSort) {
+    match by {
+        ProcSort::Cpu => p.sort_by(|a, b| b.cpu.total_cmp(&a.cpu)),
+        ProcSort::Mem => p.sort_by(|a, b| b.mem.total_cmp(&a.mem)),
+        ProcSort::Pid => p.sort_by_key(|x| x.pid),
+        ProcSort::Name => p.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+    }
+}
+
+// ==================================================================== UI 组件
+
+fn label(text: impl Into<SharedString>) -> gpui::Div {
+    div().text_xs().text_color(theme::faint()).child(text.into())
+}
+
+fn button(id: impl Into<SharedString>, text: impl Into<SharedString>, enabled: bool) -> Stateful<gpui::Div> {
+    let d = div()
+        .id(gpui::ElementId::Name(id.into()))
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::border())
+        .text_xs()
+        .child(text.into());
+    if enabled {
+        d.text_color(theme::text()).cursor_pointer().hover(|s| s.bg(theme::hover()))
+    } else {
+        d.text_color(theme::faint())
+    }
+}
+
+fn bar(pct_v: f32, color: Hsla) -> gpui::Div {
+    div()
+        .h(px(5.))
+        .w_full()
+        .rounded_full()
+        .bg(theme::track())
+        .child(div().h_full().rounded_full().bg(color).w(gpui::relative((pct_v / 100.0).clamp(0.0, 1.0))))
+}
+
+fn history(values: &VecDeque<f32>, color: Hsla) -> gpui::Div {
+    let pad = HIST.saturating_sub(values.len());
+    div()
+        .h(px(44.))
+        .mt_3()
+        .flex()
+        .items_end()
+        .gap(px(2.))
+        .children((0..pad).map(|_| div().flex_1().h(px(1.)).bg(theme::track())))
+        .children(values.iter().map(move |v| {
+            div().flex_1().rounded_t(px(1.)).bg(color.opacity(0.75)).h(gpui::relative((v / 100.0).clamp(0.02, 1.0)))
+        }))
+}
+
+/// 把绝对数值按窗口内最大值缩放成百分比，用于网速图
+fn scaled(values: &VecDeque<f32>, max: f32) -> VecDeque<f32> {
+    let max = max.max(1.0);
+    values.iter().map(|v| v / max * 100.0).collect()
+}
+
+fn card() -> gpui::Div {
+    div().p_4().rounded_lg().bg(theme::card()).border_1().border_color(theme::border()).flex().flex_col()
+}
+
+fn mono() -> gpui::Div {
+    div().font_family("Menlo").text_xs()
+}
+
+fn cell(w: f32) -> gpui::Div {
+    div().w(px(w)).flex_shrink_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+}
+
+// ==================================================================== 渲染
+
+impl SshDesk {
+    fn render_left(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.current.clone();
+        div()
+            .w(px(232.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(theme::sidebar())
+            .border_r_1()
+            .border_color(theme::border())
+            .flex()
+            .flex_col()
+            // 顶部留给红绿灯，可拖动窗口
+            .child(div().h(px(TOPBAR_H)).flex_shrink_0().window_control_area(WindowControlArea::Drag))
+            .child(
+                div().px_4().pb_3().flex().items_center().gap_2().child(
+                    div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).child("SSH Desk"),
+                ),
+            )
+            .child(
+                div().px_2().child(
+                    div().px_2().pb_1().flex().justify_between().items_center()
+                        .child(label("服务器"))
+                        .child(
+                            div().id("refresh-hosts").text_xs().text_color(theme::faint()).cursor_pointer()
+                                .hover(|s| s.text_color(theme::text()))
+                                .child("刷新")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.hosts = remote::load_hosts();
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .id("hosts")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .when(self.hosts.is_empty(), |d| {
+                        d.child(
+                            div().px_2().py_2().text_xs().text_color(theme::faint())
+                                .child("~/.ssh/config 中没有找到主机。点下方「编辑 SSH 配置」添加 Host 条目。"),
+                        )
+                    })
+                    .children(self.hosts.iter().map(|h| {
+                        let active = current.as_deref() == Some(h.as_str());
+                        let status = self.sessions.get(h).map(|s| if s.connected { theme::ok() } else if s.error.is_some() { theme::warn() } else { theme::faint() });
+                        let host = h.clone();
+                        div()
+                            .id(gpui::ElementId::Name(format!("host-{h}").into()))
+                            .px_2()
+                            .py(px(6.))
+                            .mb(px(1.))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(if active { theme::text() } else { theme::muted() })
+                            .when(active, |d| d.bg(theme::selected()))
+                            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+                            .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(status.unwrap_or(theme::track())))
+                            .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(h.clone()))
+                            .on_click(cx.listener(move |this, _, window, cx| this.select_host(host.clone(), window, cx)))
+                    })),
+            )
+            .when(current.is_some(), |d| {
+                d.child(
+                    div().px_2().pt_2().pb_1().border_t_1().border_color(theme::border())
+                        .child(div().px_2().pb_1().child(label("功能")))
+                        .children(Tab::ALL.iter().map(|&tab| {
+                            let active = self.tab == tab;
+                            div()
+                                .id(gpui::ElementId::Name(format!("tab-{}", tab.label()).into()))
+                                .px_2()
+                                .py(px(6.))
+                                .mb(px(1.))
+                                .rounded_md()
+                                .flex()
+                                .gap_2()
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(if active { theme::text() } else { theme::muted() })
+                                .when(active, |d| d.bg(theme::selected()))
+                                .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+                                .child(div().w(px(16.)).text_color(if active { theme::accent() } else { theme::faint() }).child(tab.icon()))
+                                .child(tab.label())
+                                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
+                        })),
+                )
+            })
+            .child(
+                div().p_2().border_t_1().border_color(theme::border()).child(
+                    div()
+                        .id("edit-config")
+                        .px_2()
+                        .py(px(6.))
+                        .rounded_md()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::hover()))
+                        .child("编辑 SSH 配置")
+                        .on_click(cx.listener(|_, _, _, _| {
+                            if let Some(home) = dirs::home_dir() {
+                                let p = home.join(".ssh/config");
+                                if !p.exists() {
+                                    let _ = std::fs::create_dir_all(home.join(".ssh"));
+                                    let _ = std::fs::write(&p, "# 示例：\n# Host myserver\n#     HostName 1.2.3.4\n#     User root\n#     Port 22\n");
+                                }
+                                let _ = std::process::Command::new("open").arg("-t").arg(&p).spawn();
+                            }
+                        })),
+                ),
+            )
+    }
+
+    fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = match &self.current {
+            Some(h) => format!("{h}  ·  {}", self.tab.label()),
+            None => "SSH Desk".into(),
+        };
+        let s = self.session();
+        let status = s.map(|s| {
+            if s.connected {
+                ("已连接", theme::ok())
+            } else if s.error.is_some() {
+                ("等待认证", theme::warn())
+            } else {
+                ("连接中", theme::faint())
+            }
+        });
+        div()
+            .h(px(TOPBAR_H))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .when(!self.show_left, |d| d.pl(px(84.)))
+            .border_b_1()
+            .border_color(theme::border())
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                div().id("toggle-left").text_sm().text_color(theme::faint()).cursor_pointer()
+                    .hover(|s| s.text_color(theme::text()))
+                    .child("◧")
+                    .on_click(cx.listener(|this, _, _, cx| { this.show_left = !this.show_left; cx.notify(); })),
+            )
+            .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).text_color(theme::text()).child(title))
+            .when_some(status, |d, (text, color)| {
+                d.child(div().flex().items_center().gap_1p5().text_xs().text_color(theme::muted())
+                    .child(div().size(px(6.)).rounded_full().bg(color)).child(text))
+            })
+            .when(!self.show_right, |d| {
+                d.child(
+                    div().id("toggle-right").text_sm().text_color(theme::faint()).cursor_pointer()
+                        .hover(|s| s.text_color(theme::text()))
+                        .child("◨")
+                        .on_click(cx.listener(|this, _, _, cx| { this.show_right = true; cx.notify(); })),
+                )
+            })
+    }
+
+    fn render_center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(s) = self.session() else {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).child("选择一台服务器"))
+                .child(div().text_sm().text_color(theme::muted()).child("从左侧列表选择 ~/.ssh/config 中的主机，右侧终端会自动连接。"))
+                .into_any_element();
+        };
+        if !s.connected && self.tab != Tab::Files {
+            if let Some(err) = &s.error {
+                let need_auth = err.contains("Permission denied") || err.contains("Host key") || err.contains("passphrase") || err.contains("verification");
+                return div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px_8()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme::text())
+                        .child(if need_auth { "请在右侧终端完成登录" } else { "暂时无法连接" }))
+                    .child(div().text_sm().text_color(theme::muted()).max_w(px(460.))
+                        .child(if need_auth { "输入密码或确认主机指纹后，面板会复用这条连接自动刷新。" } else { "正在重试…" }))
+                    .child(mono().mt_2().text_color(theme::faint()).max_w(px(520.)).child(err.clone()))
+                    .into_any_element();
+            }
+            if s.stats.is_none() {
+                return div().size_full().flex().items_center().justify_center().text_sm().text_color(theme::muted())
+                    .child("正在连接…").into_any_element();
+            }
+        }
+        match self.tab {
+            Tab::Overview => self.render_overview(),
+            Tab::Processes => self.render_processes(cx).into_any_element(),
+            Tab::Services => self.render_services(cx).into_any_element(),
+            Tab::Files => self.render_files(window, cx).into_any_element(),
+        }
+    }
+
+    fn render_overview(&self) -> AnyElement {
+        let s = self.session().unwrap();
+        let Some(st) = &s.stats else {
+            return div().p_6().text_sm().text_color(theme::muted()).child("正在获取数据…").into_any_element();
+        };
+        let r = &st.raw;
+        let mem_used = r.mem_total.saturating_sub(r.mem_avail);
+        let mem_pct = pct(mem_used, r.mem_total);
+        let big = |t: String| div().mt_1().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).child(t);
+        let sub = |t: String| div().mt_1().text_xs().text_color(theme::muted()).child(t);
+
+        div()
+            .id("overview")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div().flex().flex_wrap().gap_4()
+                    .child(card().flex_1().min_w(px(220.))
+                        .child(label("CPU"))
+                        .child(big(format!("{:.1}%", st.cpu_pct)))
+                        .child(div().mt_2().child(bar(st.cpu_pct, theme::level(st.cpu_pct))))
+                        .child(sub(format!("{} 核 · 负载 {:.2} / {:.2} / {:.2}", r.cores, r.load[0], r.load[1], r.load[2])))
+                        .child(history(&s.cpu_hist, theme::accent())))
+                    .child(card().flex_1().min_w(px(220.))
+                        .child(label("内存"))
+                        .child(big(format!("{mem_pct:.1}%")))
+                        .child(div().mt_2().child(bar(mem_pct, theme::level(mem_pct))))
+                        .child(sub(format!(
+                            "{} / {}{}",
+                            fmt_bytes(mem_used as f64),
+                            fmt_bytes(r.mem_total as f64),
+                            if r.swap_total > 0 {
+                                format!(" · Swap {} / {}", fmt_bytes((r.swap_total - r.swap_free) as f64), fmt_bytes(r.swap_total as f64))
+                            } else {
+                                String::new()
+                            }
+                        )))
+                        .child(history(&s.mem_hist, theme::ok()))),
+            )
+            .child(
+                div().flex().flex_wrap().gap_4()
+                    .child(card().flex_1().min_w(px(220.))
+                        .child(label("网络"))
+                        .child(div().mt_1().flex().gap_4().text_lg().font_weight(FontWeight::SEMIBOLD)
+                            .child(div().text_color(theme::ok()).child(format!("↓ {}/s", fmt_bytes(st.rx_rate))))
+                            .child(div().text_color(theme::accent()).child(format!("↑ {}/s", fmt_bytes(st.tx_rate)))))
+                        .child(sub(format!("累计接收 {} · 发送 {}", fmt_bytes(r.rx as f64), fmt_bytes(r.tx as f64))))
+                        .child({
+                            // 上下行共用同一刻度，便于比较
+                            let max = s.rx_hist.iter().chain(s.tx_hist.iter()).copied().fold(0.0, f32::max);
+                            div().flex().flex_col()
+                                .child(history(&scaled(&s.rx_hist, max), theme::ok()).h(px(22.)))
+                                .child(history(&scaled(&s.tx_hist, max), theme::accent()).h(px(22.)).mt_1())
+                        }))
+                    .child(card().flex_1().min_w(px(220.))
+                        .child(label("系统"))
+                        .child(big(fmt_duration(r.uptime)))
+                        .child(sub(format!("{} · {}", r.hostname, r.kernel)))),
+            )
+            .child(
+                card()
+                    .child(label("磁盘"))
+                    .children(r.disks.iter().map(|d| {
+                        let p = pct(d.used, d.total);
+                        div().mt_3().flex().flex_col().gap_1()
+                            .child(div().flex().justify_between()
+                                .child(mono().text_color(theme::text()).child(d.mount.clone()))
+                                .child(div().text_xs().text_color(theme::muted())
+                                    .child(format!("{} / {} · {:.0}%", fmt_bytes(d.used as f64), fmt_bytes(d.total as f64), p))))
+                            .child(bar(p, theme::level(p)))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_processes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.session().unwrap();
+        let sel = s.sel_pid;
+        let has_sel = sel.is_some();
+        let q = self.query(&self.search.procs, cx);
+        let rows: Vec<&Proc> = s
+            .procs
+            .iter()
+            .filter(|p| matches(&q, &[&p.name, &p.args, &p.user, &p.pid.to_string()]))
+            .collect();
+        let summary = if q.is_empty() {
+            format!("共 {} 个进程 · 每 2 秒刷新", s.procs.len())
+        } else {
+            format!("匹配 {} / {}", rows.len(), s.procs.len())
+        };
+        let header = |id: &'static str, text: &'static str, w: Option<f32>, sort: Option<ProcSort>| {
+            let active = sort.is_some() && sort == Some(s.proc_sort);
+            let mut d = div().id(id).whitespace_nowrap().text_color(if active { theme::accent() } else { theme::faint() });
+            d = match w { Some(w) => d.w(px(w)).flex_shrink_0(), None => d.flex_1() };
+            if let Some(sort) = sort {
+                d = d.cursor_pointer().hover(|s| s.text_color(theme::text())).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(s) = this.session_mut() {
+                        s.proc_sort = sort;
+                        sort_procs(&mut s.procs, sort);
+                    }
+                    cx.notify();
+                }));
+            }
+            d.child(if active { format!("{text} ↓") } else { text.to_string() })
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div().px_6().py_3().flex().items_center().gap_2()
+                    .child(div().w(px(240.)).flex_shrink_0().child(self.search.procs.clone()))
+                    .child(div().flex_1().pl_1().text_xs().text_color(theme::muted()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
+                    .child(button("term", "结束 (TERM)", has_sel).when(has_sel, |b| b.on_click(cx.listener(|this, _, w, cx| this.kill_selected("TERM", w, cx)))))
+                    .child(button("kill", "强制结束 (KILL)", has_sel).when(has_sel, |b| b.text_color(theme::bad()).on_click(cx.listener(|this, _, w, cx| this.kill_selected("KILL", w, cx))))),
+            )
+            .child(
+                div().mx_6().px_3().py_2().flex().gap_3().text_xs().border_b_1().border_color(theme::border())
+                    .child(header("h-pid", "PID", Some(64.), Some(ProcSort::Pid)))
+                    .child(header("h-name", "名称", Some(150.), Some(ProcSort::Name)))
+                    .child(header("h-user", "用户", Some(90.), None))
+                    .child(header("h-cpu", "CPU %", Some(60.), Some(ProcSort::Cpu)))
+                    .child(header("h-mem", "内存 %", Some(60.), Some(ProcSort::Mem)))
+                    .child(header("h-rss", "RSS", Some(70.), None))
+                    .child(header("h-time", "运行时长", Some(90.), None))
+                    .child(header("h-cmd", "命令", None, None)),
+            )
+            .child(
+                div().id("proc-list").flex_1().overflow_y_scroll().px_6().pb_4()
+                    .when(rows.is_empty() && !q.is_empty(), |d| d.child(div().p_3().text_xs().text_color(theme::faint()).child("没有匹配的进程（只在 CPU 占用前 400 的进程中搜索）")))
+                    .children(rows.into_iter().map(|p| {
+                        let pid = p.pid;
+                        let active = sel == Some(pid);
+                        div()
+                            .id(("proc", pid as usize))
+                            .px_3()
+                            .py(px(5.))
+                            .flex()
+                            .gap_3()
+                            .text_xs()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_color(theme::text())
+                            .when(active, |d| d.bg(theme::selected()))
+                            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+                            .child(cell(64.).font_family("Menlo").text_color(theme::muted()).child(pid.to_string()))
+                            .child(cell(150.).child(p.name.clone()))
+                            .child(cell(90.).text_color(theme::muted()).child(p.user.clone()))
+                            .child(cell(60.).font_family("Menlo").text_color(if p.cpu > 50.0 { theme::warn() } else { theme::text() }).child(format!("{:.1}", p.cpu)))
+                            .child(cell(60.).font_family("Menlo").child(format!("{:.1}", p.mem)))
+                            .child(cell(70.).font_family("Menlo").text_color(theme::muted()).child(fmt_bytes(p.rss as f64)))
+                            .child(cell(90.).font_family("Menlo").text_color(theme::muted()).child(p.etime.clone()))
+                            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family("Menlo").text_color(theme::faint()).child(p.args.clone()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.session_mut() {
+                                    s.sel_pid = if s.sel_pid == Some(pid) { None } else { Some(pid) };
+                                }
+                                cx.notify();
+                            }))
+                    })),
+            )
+    }
+
+    fn render_services(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.session().unwrap();
+        let Some(list) = &s.services else {
+            return div().p_6().text_sm().text_color(theme::muted()).child("正在读取服务列表…").into_any_element();
+        };
+        if list.is_empty() {
+            return div().p_6().text_sm().text_color(theme::muted()).child("这台服务器上没有 systemd，或没有可显示的服务。").into_any_element();
+        }
+        let filter = s.svc_filter;
+        let q = self.query(&self.search.services, cx);
+        let sel = s.sel_unit.clone();
+        let selected = sel.as_ref().and_then(|u| list.iter().find(|x| &x.unit == u)).cloned();
+        let rows: Vec<&Service> = list
+            .iter()
+            .filter(|x| match filter {
+                SvcFilter::All => true,
+                SvcFilter::Running => x.active == "active",
+                SvcFilter::Failed => x.active == "failed",
+            })
+            .filter(|x| matches(&q, &[&x.unit, &x.desc]))
+            .collect();
+        let count = rows.len();
+        let chip = |id: &'static str, text: &'static str, f: SvcFilter| {
+            let active = filter == f;
+            div().id(id).px_2p5().py(px(3.)).rounded_full().text_xs().cursor_pointer()
+                .text_color(if active { theme::text() } else { theme::muted() })
+                .when(active, |d| d.bg(theme::selected()))
+                .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+                .child(text)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(s) = this.session_mut() { s.svc_filter = f; }
+                    cx.notify();
+                }))
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div().px_6().py_3().flex().items_center().gap_1()
+                    .child(chip("f-all", "全部", SvcFilter::All))
+                    .child(chip("f-run", "运行中", SvcFilter::Running))
+                    .child(chip("f-fail", "失败", SvcFilter::Failed))
+                    .child(div().ml_2().w(px(200.)).flex_shrink_0().child(self.search.services.clone()))
+                    .child(div().flex_1().pl_2().text_xs().text_color(theme::faint()).child(format!("{count} 个服务")))
+                    .child(button("svc-refresh", "刷新", true).on_click(cx.listener(|this, _, _, cx| this.load_services(cx)))),
+            )
+            .child(
+                div().id("svc-list").flex_1().overflow_y_scroll().px_6().pb_2()
+                    .children(rows.into_iter().enumerate().map(|(i, x)| {
+                        let unit = x.unit.clone();
+                        let active = sel.as_deref() == Some(x.unit.as_str());
+                        let color = match x.active.as_str() { "active" => theme::ok(), "failed" => theme::bad(), _ => theme::faint() };
+                        div()
+                            .id(("svc", i))
+                            .px_3()
+                            .py(px(5.))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(active, |d| d.bg(theme::selected()))
+                            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+                            .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(color))
+                            .child(cell(240.).font_family("Menlo").text_color(theme::text()).child(x.unit.clone()))
+                            .child(cell(120.).text_color(theme::muted()).child(format!("{} · {}", x.active, x.sub)))
+                            .child(cell(70.).text_color(theme::faint()).child(x.enabled.clone()))
+                            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme::faint()).child(x.desc.clone()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.session_mut() {
+                                    s.sel_unit = Some(unit.clone());
+                                    s.svc_logs = None;
+                                }
+                                this.load_logs(unit.clone(), cx);
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .when_some(selected, |d, svc| {
+                let running = svc.active == "active";
+                let logs = s.svc_logs.clone();
+                d.child(
+                    div().h(px(280.)).flex_shrink_0().border_t_1().border_color(theme::border()).flex().flex_col()
+                        .child(
+                            div().px_6().py_2().flex().items_center().gap_2()
+                                .child(div().flex_1().font_family("Menlo").text_sm().text_color(theme::text()).child(svc.unit.clone()))
+                                .when(running, |d| d
+                                    .child(button("a-restart", "重启", true).on_click(cx.listener(|this, _, w, cx| this.service_action("restart", w, cx))))
+                                    .child(button("a-stop", "停止", true).text_color(theme::bad()).on_click(cx.listener(|this, _, w, cx| this.service_action("stop", w, cx)))))
+                                .when(!running, |d| d
+                                    .child(button("a-start", "启动", true).on_click(cx.listener(|this, _, w, cx| this.service_action("start", w, cx)))))
+                                .when(svc.enabled == "enabled", |d| d
+                                    .child(button("a-disable", "取消自启", true).on_click(cx.listener(|this, _, w, cx| this.service_action("disable", w, cx)))))
+                                .when(svc.enabled == "disabled", |d| d
+                                    .child(button("a-enable", "设为自启", true).on_click(cx.listener(|this, _, w, cx| this.service_action("enable", w, cx))))),
+                        )
+                        .child(
+                            div().id("svc-logs").flex_1().overflow_y_scroll().mx_6().mb_4().p_3().rounded_md().bg(theme::term_bg())
+                                .child(match logs {
+                                    None => mono().text_color(theme::faint()).child("正在读取日志…"),
+                                    Some(text) => mono().text_color(theme::muted()).flex().flex_col()
+                                        .children(text.lines().rev().take(200).collect::<Vec<_>>().into_iter().rev().map(|l| div().whitespace_nowrap().child(l.to_string()))),
+                                }),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_files(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.session().unwrap();
+        let cwd = s.cwd.clone();
+        let sel = s.sel_file.clone();
+        let sel_entry = sel.as_ref().and_then(|n| s.files.iter().find(|f| &f.name == n)).cloned();
+        let has_sel = sel_entry.is_some();
+        let sel_is_file = sel_entry.as_ref().is_some_and(|f| !f.is_dir);
+        let q = self.query(&self.search.files, cx);
+        let show_hidden = self.show_hidden;
+        let rows: Vec<&FileEntry> = s
+            .files
+            .iter()
+            .filter(|f| show_hidden || !f.name.starts_with('.'))
+            .filter(|f| matches(&q, &[&f.name]))
+            .collect();
+        let hidden_count = s.files.iter().filter(|f| f.name.starts_with('.')).count();
+        let summary = if rows.len() == s.files.len() {
+            format!("{} 项", s.files.len())
+        } else {
+            format!("显示 {} / {} 项", rows.len(), s.files.len())
+        };
+
+        // 面包屑
+        let mut crumbs: Vec<(String, String)> = vec![("/".into(), "/".into())];
+        let mut acc = String::new();
+        for part in cwd.split('/').filter(|p| !p.is_empty()) {
+            acc.push('/');
+            acc.push_str(part);
+            crumbs.push((part.to_string(), acc.clone()));
+        }
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div().px_6().py_3().flex().items_center().gap_2()
+                    .child(button("up", "↑ 上一级", cwd != "/").on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(c) = this.session().map(|s| s.cwd.clone()) {
+                            this.load_dir(remote::parent(&c), cx);
+                        }
+                    })))
+                    .child(
+                        div().flex_1().min_w(px(0.)).overflow_hidden().flex().items_center().font_family("Menlo").text_xs()
+                            .children(crumbs.into_iter().enumerate().map(|(i, (name, path))| {
+                                div().flex().items_center()
+                                    .when(i > 1, |d| d.child(div().text_color(theme::faint()).child("/")))
+                                    .child(div().id(("crumb", i)).px_1().rounded_sm().cursor_pointer().text_color(theme::muted())
+                                        .hover(|s| s.text_color(theme::text()).bg(theme::hover()))
+                                        .child(name)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.load_dir(path.clone(), cx))))
+                            })),
+                    )
+                    .child(button("home", "主目录", true).on_click(cx.listener(|this, _, _, cx| this.load_dir("~".into(), cx))))
+                    .child(button("refresh-files", "刷新", true).on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))),
+            )
+            .child(
+                div().px_6().pb_2().flex().items_center().gap_2()
+                    .child(div().w(px(220.)).flex_shrink_0().child(self.search.files.clone()))
+                    .child(
+                        div().id("toggle-hidden").flex().items_center().gap_1p5().px_2().py_1().rounded_md().text_xs().cursor_pointer()
+                            .text_color(theme::muted())
+                            .hover(|s| s.bg(theme::hover()))
+                            .child(div().size(px(12.)).flex().items_center().justify_center().rounded_sm().border_1()
+                                .border_color(if show_hidden { theme::accent() } else { theme::border() })
+                                .when(show_hidden, |d| d.bg(theme::accent()).text_color(theme::bg()).child(div().text_size(px(9.)).child("✓"))))
+                            .child(format!("隐藏文件（{hidden_count}）"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_hidden = !this.show_hidden;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1().text_xs().text_color(theme::faint()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
+                    .child(button("mkdir", "新建文件夹", true).on_click(cx.listener(|this, _, w, cx| this.open_dialog(DialogKind::NewFolder, w, cx))))
+                    .child(button("upload", "上传…", true).on_click(cx.listener(|this, _, _, cx| this.upload(cx)))),
+            )
+            .child(
+                div().mx_6().px_3().py_2().flex().gap_3().text_xs().text_color(theme::faint()).border_b_1().border_color(theme::border())
+                    .child(div().flex_1().child("名称"))
+                    .child(cell(80.).child("大小"))
+                    .child(cell(90.).child("权限"))
+                    .child(cell(120.).child("修改时间")),
+            )
+            .child(
+                div().id("file-list").flex_1().overflow_y_scroll().px_6().pb_2()
+                    .when(rows.is_empty(), |d| d.child(div().p_3().text_xs().text_color(theme::faint()).child(
+                        if !s.files_loaded { "正在读取…" } else if s.files.is_empty() { "空目录" } else { "没有匹配的文件" })))
+                    .children(rows.into_iter().enumerate().map(|(i, f)| {
+                        let name = f.name.clone();
+                        let is_dir = f.is_dir;
+                        let active = sel.as_deref() == Some(f.name.as_str());
+                        let dir = cwd.clone();
+                        div()
+                            .id(("file", i))
+                            .px_3()
+                            .py(px(5.))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(active, |d| d.bg(theme::selected()))
+                            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+                            .child(
+                                div().flex_1().min_w(px(0.)).flex().items_center().gap_2()
+                                    .child(div().w(px(14.)).text_color(if is_dir { theme::accent() } else { theme::faint() })
+                                        .child(if is_dir { "▸" } else if f.kind == 'l' { "↪" } else { "·" }))
+                                    .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                        .text_color(if is_dir { theme::text() } else { theme::muted() })
+                                        .child(if is_dir { format!("{}/", f.name) } else { f.name.clone() })),
+                            )
+                            .child(cell(80.).font_family("Menlo").text_color(theme::faint()).child(if is_dir { String::new() } else { fmt_bytes(f.size as f64) }))
+                            .child(cell(90.).font_family("Menlo").text_color(theme::faint()).child(f.mode.clone()))
+                            .child(cell(120.).text_color(theme::faint()).child(fmt_time(f.mtime)))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                if ev.click_count() >= 2 {
+                                    if is_dir {
+                                        this.load_dir(remote::join(&dir, &name), cx);
+                                    } else {
+                                        let p = remote::join(&dir, &name);
+                                        this.send_to_terminal(format!("${{EDITOR:-vi}} {}", remote::sh_quote(&p)), window, cx);
+                                    }
+                                    return;
+                                }
+                                if let Some(s) = this.session_mut() {
+                                    s.sel_file = Some(name.clone());
+                                }
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(
+                div().px_6().py_2().flex().items_center().gap_2().border_t_1().border_color(theme::border())
+                    .child(div().flex_1().min_w(px(0.)).text_xs().text_color(theme::faint()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(match &sel_entry {
+                        Some(f) => format!("已选择：{}", f.name),
+                        None => "双击文件夹进入，双击文件在终端中用编辑器打开".into(),
+                    }))
+                    .child(button("f-cd", "在终端中打开", true).on_click(cx.listener(|this, _, window, cx| {
+                        let target = match this.selected_path() {
+                            Some((p, true)) => Some(p),
+                            _ => this.session().map(|s| s.cwd.clone()),
+                        };
+                        if let Some(p) = target {
+                            this.send_to_terminal(format!("cd {}", remote::sh_quote(&p)), window, cx);
+                        }
+                    })))
+                    .child(button("f-edit", "编辑", sel_is_file).when(sel_is_file, |b| b.on_click(cx.listener(|this, _, window, cx| {
+                        if let Some((p, _)) = this.selected_path() {
+                            this.send_to_terminal(format!("${{EDITOR:-vi}} {}", remote::sh_quote(&p)), window, cx);
+                        }
+                    }))))
+                    .child(button("f-rename", "重命名", has_sel).when(has_sel, |b| b.on_click(cx.listener(|this, _, w, cx| {
+                        if let Some(name) = this.session().and_then(|s| s.sel_file.clone()) {
+                            this.open_dialog(DialogKind::Rename(name), w, cx);
+                        }
+                    }))))
+                    .child(button("f-dl", "下载", has_sel).when(has_sel, |b| b.on_click(cx.listener(|this, _, _, cx| this.download_selected(cx)))))
+                    .child(button("f-del", "删除", has_sel).when(has_sel, |b| b.text_color(theme::bad()).on_click(cx.listener(|this, _, w, cx| this.delete_selected(w, cx))))),
+            )
+    }
+
+    fn render_right(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.session();
+        let resizing = self.resizing;
+        // 标签栏：每个标签是一条独立的 SSH 会话（复用同一连接，无需重复登录）
+        let tabs: Vec<(usize, String, bool, bool)> = s
+            .map(|s| {
+                s.terminals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let t = t.read(cx);
+                        let title = if t.title.trim().is_empty() { format!("终端 {}", i + 1) } else { t.title.clone() };
+                        (i, title, i == s.active_term, t.exited)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let multi = tabs.len() > 1;
+        div()
+            .w(px(self.right_w))
+            .flex_shrink_0()
+            .h_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(theme::term_bg())
+            .border_l_1()
+            .border_color(if resizing { theme::accent() } else { theme::border() })
+            // 左边缘拖动条：调整终端栏宽度
+            .child(
+                div()
+                    .id("right-resize")
+                    .absolute()
+                    .left(px(-3.))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(6.))
+                    .cursor_col_resize()
+                    .hover(|s| s.bg(theme::accent().opacity(0.4)))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.resizing = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div().h(px(TOPBAR_H)).flex_shrink_0().pl_2().pr_2().flex().items_end().gap_1().border_b_1().border_color(theme::border())
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(s.is_none(), |d| d.items_center().child(div().px_1().text_sm().text_color(theme::muted()).child("终端")))
+                    .child(
+                        div().id("term-tabs").flex_1().min_w(px(0.)).h_full().flex().items_end().gap_1().overflow_x_scroll()
+                            .children(tabs.into_iter().map(|(i, title, active, exited)| {
+                                div()
+                                    .id(("term-tab", i))
+                                    .group("term-tab")
+                                    .h(px(30.))
+                                    .max_w(px(200.))
+                                    .flex_shrink_0()
+                                    .pl_3()
+                                    .pr_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded_t_md()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .when(active, |d| d.bg(theme::selected()).text_color(theme::text()))
+                                    .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.bg(theme::hover())))
+                                    .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(if exited { theme::faint() } else { theme::ok() }))
+                                    .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                                    .child(
+                                        div()
+                                            .id(("term-close", i))
+                                            .w(px(18.))
+                                            .h(px(18.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_sm()
+                                            .text_color(theme::faint())
+                                            .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                                            .child(if multi { "×" } else { "↻" })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.close_terminal(i, window, cx);
+                                            })),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(s) = this.session_mut() {
+                                            s.active_term = i;
+                                        }
+                                        this.focus_terminal(window, cx);
+                                        cx.notify();
+                                    }))
+                            }))
+                            .when(s.is_some(), |d| {
+                                d.child(
+                                    div().id("term-new").mb_1().w(px(24.)).h(px(24.)).flex_shrink_0().flex().items_center().justify_center()
+                                        .rounded_md().text_sm().text_color(theme::faint()).cursor_pointer()
+                                        .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                                        .child("+")
+                                        .on_click(cx.listener(|this, _, window, cx| this.new_terminal(window, cx))),
+                                )
+                            }),
+                    )
+                    .child(div().id("hide-right").mb_1().w(px(24.)).h(px(24.)).flex().items_center().justify_center()
+                        .rounded_md().text_sm().text_color(theme::faint()).cursor_pointer()
+                        .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                        .child("⇥")
+                        .on_click(cx.listener(|this, _, _, cx| { this.show_right = false; cx.notify(); }))),
+            )
+            .child(match s {
+                Some(s) => div().flex_1().min_h(px(0.)).child(s.terminal().clone()),
+                None => div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint()).child("选择服务器后在这里打开 SSH 终端"),
+            })
+    }
+}
+
+impl SshDesk {
+    fn render_dialog(&self, d: &Dialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, ok) = match &d.kind {
+            DialogKind::NewFolder => ("新建文件夹".to_string(), "创建"),
+            DialogKind::Rename(old) => (format!("重命名「{old}」"), "重命名"),
+        };
+        let cwd = self.session().map(|s| s.cwd.clone()).unwrap_or_default();
+        div()
+            .id("dialog-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui::black().opacity(0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            // 用 mouse_down 而不是 click：在输入框里拖选文字拖到外面松开时不应关闭
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, w, cx| this.close_dialog(w, cx)))
+            .child(
+                div()
+                    .id("dialog")
+                    .w(px(400.))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(theme::card())
+                    .border_1()
+                    .border_color(theme::border())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    // 点对话框本身不关闭
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                    .child(mono().text_color(theme::faint()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("位置：{cwd}")))
+                    .child(d.input.clone())
+                    .child(
+                        div().flex().justify_end().gap_2()
+                            .child(button("dlg-cancel", "取消", true).on_click(cx.listener(|this, _, w, cx| this.close_dialog(w, cx))))
+                            .child(button("dlg-ok", ok, true).bg(theme::accent()).border_color(theme::accent()).text_color(theme::bg())
+                                .on_click(cx.listener(|this, _, w, cx| this.submit_dialog(w, cx)))),
+                    ),
+            )
+    }
+}
+
+impl Render for SshDesk {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let center = self.render_center(window, cx);
+        div()
+            .key_context("SshDesk")
+            .on_action(cx.listener(|this, _: &ToggleLeft, _, cx| { this.show_left = !this.show_left; cx.notify(); }))
+            .on_action(cx.listener(|this, _: &ToggleRight, _, cx| { this.show_right = !this.show_right; cx.notify(); }))
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
+            .on_action(cx.listener(|this, _: &NewTerminal, window, cx| this.new_terminal(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTerminal, window, cx| {
+                if let Some(ix) = this.session().map(|s| s.active_term) {
+                    this.close_terminal(ix, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTerminal, window, cx| this.switch_terminal(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevTerminal, window, cx| this.switch_terminal(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)))
+            // 拖动终端栏宽度
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
+                if this.resizing {
+                    if ev.pressed_button != Some(gpui::MouseButton::Left) {
+                        this.resizing = false;
+                    } else {
+                        let w = f32::from(window.viewport_size().width);
+                        let min_center = if this.show_left { 232.0 + 380.0 } else { 380.0 };
+                        this.right_w = (w - f32::from(ev.position.x)).clamp(320.0, (w - min_center).max(320.0));
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.resizing {
+                    this.resizing = false;
+                    cx.notify();
+                }
+            }))
+            .when(self.resizing, |d| d.cursor_col_resize())
+            .size_full()
+            .relative()
+            .flex()
+            .bg(theme::bg())
+            .text_color(theme::text())
+            .when(self.show_left, |d| d.child(self.render_left(cx)))
+            .child(
+                div().flex_1().min_w(px(0.)).h_full().flex().flex_col()
+                    .child(self.render_topbar(cx))
+                    .child(div().flex_1().min_h(px(0.)).relative().child(center).when_some(self.notice.as_ref(), |d, n| {
+                        d.child(
+                            div().absolute().bottom_4().left_6().right_6().flex().justify_center().child(
+                                div().px_4().py_2().rounded_lg().bg(theme::card()).border_1()
+                                    .border_color(if n.is_error { theme::bad() } else { theme::border() })
+                                    .text_xs().text_color(if n.is_error { theme::bad() } else { theme::text() })
+                                    .shadow_lg()
+                                    .child(n.text.clone()),
+                            ),
+                        )
+                    })),
+            )
+            .when(self.show_right, |d| d.child(self.render_right(cx)))
+            .when_some(self.dialog.as_ref(), |d, dlg| d.child(self.render_dialog(dlg, cx)))
+    }
+}
+
+fn selftest(host: &str) {
+    let t = Instant::now();
+    match remote::run(host, remote::STATS_CMD).and_then(|o| remote::parse_stats(&o)) {
+        Ok(r) => println!("stats ok ({:?}): host={} kernel={} cores={} mem={}/{} load={:?} disks={} rx={} up={}",
+            t.elapsed(), r.hostname, r.kernel, r.cores, r.mem_avail, r.mem_total, r.load, r.disks.len(), r.rx, r.uptime),
+        Err(e) => println!("stats err: {e}"),
+    }
+    match remote::run(host, remote::PS_CMD) {
+        Ok(o) => { let p = remote::parse_ps(&o); println!("ps ok: {} procs; first: {:?}", p.len(), p.first().map(|x| (&x.name, x.cpu, &x.args))); }
+        Err(e) => println!("ps err: {e}"),
+    }
+    match remote::run(host, remote::SERVICES_CMD) {
+        Ok(o) => { let s = remote::parse_services(&o); println!("services: {:?}", s.map(|v| (v.len(), v.first().map(|x| (x.unit.clone(), x.active.clone(), x.enabled.clone()))))); }
+        Err(e) => println!("svc err: {e}"),
+    }
+    match remote::run(host, &remote::list_cmd("~")) {
+        Ok(o) => { let (cwd, f) = remote::parse_ls(&o); println!("ls ok: {cwd} {} entries; {:?}", f.len(), f.iter().take(3).map(|x| (&x.name, x.is_dir, x.size)).collect::<Vec<_>>()); }
+        Err(e) => println!("ls err: {e}"),
+    }
+    println!("total {:?}", t.elapsed());
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--selftest" {
+        return selftest(&args[2]);
+    }
+    Application::new().run(|cx: &mut App| {
+        input::bind_keys(cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-f", FocusSearch, None),
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-b", ToggleLeft, None),
+            KeyBinding::new("cmd-j", ToggleRight, None),
+            KeyBinding::new("cmd-r", Refresh, None),
+            KeyBinding::new("cmd-t", NewTerminal, None),
+            KeyBinding::new("cmd-w", CloseTerminal, None),
+            KeyBinding::new("cmd-shift-]", NextTerminal, None),
+            KeyBinding::new("cmd-shift-[", PrevTerminal, None),
+            KeyBinding::new("ctrl-tab", NextTerminal, None),
+            KeyBinding::new("ctrl-shift-tab", PrevTerminal, None),
+        ]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.set_menus(vec![
+            Menu { name: "SSH Desk".into(), items: vec![MenuItem::action("退出", Quit)] },
+            Menu {
+                name: "显示".into(),
+                items: vec![
+                    MenuItem::action("切换左侧栏", ToggleLeft),
+                    MenuItem::action("切换终端栏", ToggleRight),
+                    MenuItem::action("刷新", Refresh),
+                    MenuItem::action("搜索", FocusSearch),
+                    MenuItem::separator(),
+                    MenuItem::action("新建终端标签", NewTerminal),
+                    MenuItem::action("关闭终端标签", CloseTerminal),
+                    MenuItem::action("下一个标签", NextTerminal),
+                    MenuItem::action("上一个标签", PrevTerminal),
+                ],
+            },
+        ]);
+        let bounds = Bounds::centered(None, size(px(1440.), px(880.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("SSH Desk".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.), px(13.))),
+                }),
+                window_min_size: Some(size(px(900.), px(560.))),
+                ..Default::default()
+            },
+            |window, cx| {
+                cx.new(|cx| {
+                    let mut app = SshDesk::new(window, cx);
+                    // 命令行参数：sshdesk [主机] [--tab overview|processes|services|files]
+                    let args: Vec<String> = std::env::args().skip(1).collect();
+                    let mut it = args.iter();
+                    let mut host = None;
+                    while let Some(a) = it.next() {
+                        if a == "--tab" {
+                            app.tab = Tab::from_key(it.next().map(|s| s.as_str()).unwrap_or(""));
+                        } else {
+                            host = Some(a.clone());
+                        }
+                    }
+                    // 没有指定主机时，恢复上次打开的服务器
+                    let host = host.or_else(|| app.saved.host.clone().filter(|h| app.hosts.contains(h)));
+                    if let Some(h) = host {
+                        app.select_host(h, window, cx);
+                    }
+                    app
+                })
+            },
+        )
+        .unwrap();
+        cx.activate(true);
+    });
+}
