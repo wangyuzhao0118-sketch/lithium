@@ -1,3 +1,4 @@
+mod forward;
 mod input;
 mod media;
 mod player;
@@ -5,23 +6,26 @@ mod remote;
 mod state;
 mod terminal;
 mod theme;
+mod transfer;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Application, Bounds, ClickEvent, Context, Entity, Focusable, FontWeight, Hsla, KeyBinding,
+    AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, Focusable, FontWeight, Hsla, KeyBinding,
     Menu, MenuItem, PathPromptOptions, PromptLevel, SharedString, Stateful, Subscription, Task, TitlebarOptions,
     Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, size,
 };
 
 use input::{InputEvent, TextInput};
+use forward::Forward;
 use player::VideoView;
+use transfer::{TransferDone, Transfers};
 use remote::{FileEntry, Proc, Service, fmt_bytes, fmt_duration, fmt_time};
 use terminal::{TerminalEvent, TerminalView};
 
-actions!(sshdesk, [Quit, ToggleLeft, ToggleRight, Refresh, NewTerminal, CloseTerminal, NextTerminal, PrevTerminal, FocusSearch, ShowTerminal, ShowDisk, ShowVideo]);
+actions!(sshdesk, [Quit, ToggleLeft, ToggleRight, Refresh, NewTerminal, CloseTerminal, NextTerminal, PrevTerminal, FocusSearch, ShowTerminal, ShowDisk, ShowVideo, ShowTransfers]);
 
 const TOPBAR_H: f32 = 40.0;
 const HIST: usize = 60;
@@ -32,16 +36,18 @@ enum Tab {
     Processes,
     Services,
     Files,
+    Ports,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Overview, Tab::Processes, Tab::Services, Tab::Files];
+    const ALL: [Tab; 5] = [Tab::Overview, Tab::Processes, Tab::Services, Tab::Files, Tab::Ports];
     fn label(self) -> &'static str {
         match self {
             Tab::Overview => "概览",
             Tab::Processes => "进程",
             Tab::Services => "服务",
             Tab::Files => "文件",
+            Tab::Ports => "端口转发",
         }
     }
     fn icon(self) -> &'static str {
@@ -50,6 +56,7 @@ impl Tab {
             Tab::Processes => "≡",
             Tab::Services => "⚙",
             Tab::Files => "▤",
+            Tab::Ports => "⇄",
         }
     }
     fn key(self) -> &'static str {
@@ -58,6 +65,7 @@ impl Tab {
             Tab::Processes => "processes",
             Tab::Services => "services",
             Tab::Files => "files",
+            Tab::Ports => "ports",
         }
     }
     fn from_key(k: &str) -> Tab {
@@ -71,15 +79,17 @@ enum RightMode {
     Terminal,
     Disk,
     Video,
+    Transfer,
 }
 
 impl RightMode {
-    const ALL: [RightMode; 3] = [RightMode::Terminal, RightMode::Disk, RightMode::Video];
+    const ALL: [RightMode; 4] = [RightMode::Terminal, RightMode::Disk, RightMode::Video, RightMode::Transfer];
     fn label(self) -> &'static str {
         match self {
             RightMode::Terminal => "终端",
             RightMode::Disk => "磁盘",
             RightMode::Video => "播放",
+            RightMode::Transfer => "传输",
         }
     }
     fn key(self) -> &'static str {
@@ -87,6 +97,7 @@ impl RightMode {
             RightMode::Terminal => "terminal",
             RightMode::Disk => "disk",
             RightMode::Video => "video",
+            RightMode::Transfer => "transfer",
         }
     }
     fn from_key(k: &str) -> RightMode {
@@ -97,6 +108,22 @@ impl RightMode {
 enum DialogKind {
     NewFolder,
     Rename(String),
+    Forward,
+}
+
+#[derive(Clone, PartialEq)]
+enum FwdStatus {
+    /// 等服务器连上后再建立
+    Waiting,
+    Starting,
+    Active,
+    Down(String),
+}
+
+struct FwdEntry {
+    f: Forward,
+    status: FwdStatus,
+    last_try: Option<Instant>,
 }
 
 struct Dialog {
@@ -169,6 +196,8 @@ struct Session {
     disk_busy: bool,
     du: Option<remote::DuResult>,
     du_busy: Option<String>,
+    /// None 未读取；Some(None) 服务器上没有 ss
+    listens: Option<Option<Vec<forward::Listen>>>,
 }
 
 impl Session {
@@ -193,6 +222,8 @@ struct SshDesk {
     right_w: f32,
     right_mode: RightMode,
     video: Entity<VideoView>,
+    transfers: Entity<Transfers>,
+    forwards: Vec<FwdEntry>,
     resizing: bool,
     notice: Option<Notice>,
     show_hidden: bool,
@@ -238,6 +269,9 @@ impl SshDesk {
             })
             .collect();
         let saved = state::UiState::load();
+        let transfers = cx.new(Transfers::new);
+        let mut subs: Vec<Subscription> = subs;
+        subs.push(cx.subscribe(&transfers, |this, _, ev: &TransferDone, cx| this.on_transfer_done(ev, cx)));
         Self {
             hosts: remote::load_hosts(),
             sessions: HashMap::new(),
@@ -252,6 +286,11 @@ impl SshDesk {
                 m => m,
             },
             video: cx.new(VideoView::new),
+            transfers,
+            forwards: forward::load()
+                .into_iter()
+                .map(|f| FwdEntry { f, status: FwdStatus::Waiting, last_try: None })
+                .collect(),
             resizing: false,
             notice: None,
             show_hidden: saved.show_hidden,
@@ -289,7 +328,7 @@ impl SshDesk {
             Tab::Processes => &self.search.procs,
             Tab::Services => &self.search.services,
             Tab::Files => &self.search.files,
-            Tab::Overview => return,
+            Tab::Overview | Tab::Ports => return,
         };
         if self.session().is_some() {
             window.focus(&input.read(cx).focus_handle(cx));
@@ -366,6 +405,7 @@ impl SshDesk {
                     disk_busy: false,
                     du: None,
                     du_busy: None,
+                    listens: None,
                 },
             );
         }
@@ -441,6 +481,7 @@ impl SshDesk {
         let Some(s) = self.session() else { return };
         match self.tab {
             Tab::Services if s.services.is_none() => self.load_services(cx),
+            Tab::Ports => self.load_listens(cx),
             Tab::Files if !s.files_loaded => {
                 let cwd = s.cwd.clone();
                 self.load_dir(cwd, cx)
@@ -455,6 +496,7 @@ impl SshDesk {
         if self.show_right && self.right_mode == RightMode::Disk {
             self.refresh_disk(false, cx);
         }
+        self.check_forwards(cx);
         if let Some(n) = &self.notice {
             if n.at.elapsed() > Duration::from_secs(4) {
                 self.notice = None;
@@ -625,7 +667,11 @@ impl SshDesk {
 
     fn open_dialog(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
-            let mut i = TextInput::new("名称", cx);
+            let placeholder = match kind {
+                DialogKind::Forward => "例如 8188，或 9000:8188，或 9000:10.0.0.5:80",
+                _ => "名称",
+            };
+            let mut i = TextInput::new(placeholder, cx);
             if let DialogKind::Rename(name) = &kind {
                 // 默认只选中扩展名之前的部分，和 Finder 一样
                 let stem = match name.rfind('.') {
@@ -655,6 +701,20 @@ impl SshDesk {
     fn submit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = &self.dialog else { return };
         let name = d.input.read(cx).text().trim().to_string();
+        if matches!(d.kind, DialogKind::Forward) {
+            let Some(host) = self.current.clone() else { return };
+            match forward::parse_input(&host, &name) {
+                Ok(f) => {
+                    self.close_dialog(window, cx);
+                    self.add_forward(f, cx);
+                }
+                Err(e) => {
+                    self.notify_user(e, true);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if let Err(e) = remote::valid_name(&name) {
             self.notify_user(e, true);
             cx.notify();
@@ -669,6 +729,7 @@ impl SshDesk {
                 return;
             }
             DialogKind::Rename(old) => (remote::rename_cmd(&remote::join(&cwd, old), &target), format!("已重命名为 {name}")),
+            DialogKind::Forward => return,
         };
         self.close_dialog(window, cx);
         self.run(false, cmd, cx, Box::new(move |app, _, res, cx| {
@@ -687,55 +748,148 @@ impl SshDesk {
         Some((remote::join(&s.cwd, name), f.is_dir))
     }
 
-    fn download_selected(&mut self, cx: &mut Context<Self>) {
+    fn download_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(host), Some((path, _))) = (self.current.clone(), self.selected_path()) else { return };
         let dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
-        self.notify_user(format!("正在下载 {path}…"), false);
-        cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { remote::download(&host, &path, &dir) }).await;
-            this.update(cx, |app, cx| {
-                match res {
-                    Ok(p) => {
-                        app.notify_user(format!("已下载到 {}", p.display()), false);
-                        cx.reveal_path(&p);
-                    }
-                    Err(e) => app.notify_user(format!("下载失败：{e}"), true),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.transfers.update(cx, |t, cx| t.download(&host, &path, dir, cx));
+        self.set_right_mode(RightMode::Transfer, window, cx);
     }
 
-    fn upload(&mut self, cx: &mut Context<Self>) {
-        let (Some(host), Some(cwd)) = (self.current.clone(), self.session().map(|s| s.cwd.clone())) else { return };
+    fn upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cwd) = self.session().map(|s| s.cwd.clone()) else { return };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: true,
             multiple: true,
             prompt: Some("上传".into()),
         });
+        let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
+            window_handle
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |app, cx| app.enqueue_upload(paths, cwd, window, cx)).ok();
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// 把本地文件加入上传队列（「上传…」按钮和从 Finder 拖入都走这里）
+    fn enqueue_upload(&mut self, paths: Vec<PathBuf>, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.current.clone() else { return };
+        if paths.is_empty() {
+            return;
+        }
+        self.transfers.update(cx, |t, cx| t.upload(&host, paths, &dir, cx));
+        self.set_right_mode(RightMode::Transfer, window, cx);
+    }
+
+    fn on_transfer_done(&mut self, ev: &TransferDone, cx: &mut Context<Self>) {
+        match (&ev.result, ev.kind) {
+            (Ok(_), transfer::Kind::Upload) => self.notify_user(format!("「{}」上传完成", ev.name), false),
+            (Ok(Some(p)), transfer::Kind::Download) => self.notify_user(format!("已下载到 {}", p.display()), false),
+            (Ok(None), _) => {}
+            (Err(e), _) => self.notify_user(format!("「{}」传输失败：{e}", ev.name), true),
+        }
+        // 上传到当前正在看的目录时刷新文件列表
+        if ev.kind == transfer::Kind::Upload && self.current.as_deref() == Some(ev.host.as_str()) {
+            if let Some(cwd) = self.session().map(|s| s.cwd.clone()).filter(|c| *c == ev.remote_dir) {
+                let name = ev.name.clone();
+                self.load_dir_select(cwd, Some(name), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- 端口转发
+
+    fn load_listens(&mut self, cx: &mut Context<Self>) {
+        self.run(false, forward::LISTEN_CMD.into(), cx, Box::new(|app, host, res, _| {
+            let Some(s) = app.sessions.get_mut(host) else { return };
+            match res {
+                Ok(out) => s.listens = Some(forward::parse_ss(&out)),
+                Err(e) => app.notify_user(format!("读取端口失败：{e}"), true),
+            }
+        }));
+    }
+
+    fn save_forwards(&self) {
+        forward::save(&self.forwards.iter().map(|e| e.f.clone()).collect::<Vec<_>>());
+    }
+
+    fn add_forward(&mut self, f: Forward, cx: &mut Context<Self>) {
+        if self.forwards.iter().any(|e| e.f.local == f.local) {
+            self.notify_user(format!("本地端口 {} 已经用于其他转发", f.local), true);
+            cx.notify();
+            return;
+        }
+        self.forwards.push(FwdEntry { f: f.clone(), status: FwdStatus::Waiting, last_try: None });
+        self.save_forwards();
+        self.start_forward(f.local, cx);
+    }
+
+    /// 在后台建立转发（按本地端口识别）
+    fn start_forward(&mut self, local: u16, cx: &mut Context<Self>) {
+        let Some(e) = self.forwards.iter_mut().find(|e| e.f.local == local) else { return };
+        e.status = FwdStatus::Starting;
+        e.last_try = Some(Instant::now());
+        let f = e.f.clone();
+        cx.spawn(async move |this, cx| {
+            let ff = f.clone();
+            let res = cx.background_executor().spawn(async move { forward::start(&ff) }).await;
             this.update(cx, |app, cx| {
-                app.notify_user(format!("正在上传 {} 项到 {cwd}…", paths.len()), false);
-                cx.notify();
-            })
-            .ok();
-            let dir = cwd.clone();
-            let res = cx.background_executor().spawn(async move { remote::upload(&host, &paths, &dir) }).await;
-            this.update(cx, |app, cx| {
-                match res {
-                    Ok(_) => app.notify_user("上传完成", false),
-                    Err(e) => app.notify_user(format!("上传失败：{e}"), true),
+                if let Some(e) = app.forwards.iter_mut().find(|e| e.f == f) {
+                    e.status = match &res {
+                        Ok(()) => FwdStatus::Active,
+                        Err(err) => FwdStatus::Down(err.clone()),
+                    };
                 }
-                app.load_dir(cwd, cx);
+                match res {
+                    Ok(()) => app.notify_user(format!("已转发 {} → {}:{}", f.url(), f.host, f.remote), false),
+                    Err(e) => app.notify_user(format!("端口转发失败：{e}"), true),
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    fn remove_forward(&mut self, local: u16, cx: &mut Context<Self>) {
+        let Some(ix) = self.forwards.iter().position(|e| e.f.local == local) else { return };
+        let e = self.forwards.remove(ix);
+        self.save_forwards();
+        cx.background_executor().spawn(async move { forward::stop(&e.f) }).detach();
+        self.notify_user(format!("已停止转发 localhost:{local}"), false);
+        cx.notify();
+    }
+
+    /// 定时检查：服务器连上后自动建立转发；转发断开（比如重新连接）后自动恢复
+    fn check_forwards(&mut self, cx: &mut Context<Self>) {
+        let mut retry = vec![];
+        for e in &mut self.forwards {
+            let connected = self.sessions.get(&e.f.host).is_some_and(|s| s.connected);
+            match &e.status {
+                FwdStatus::Starting => {}
+                FwdStatus::Active => {
+                    if !forward::alive(e.f.local) {
+                        e.status = FwdStatus::Down("连接已断开，正在恢复…".into());
+                        e.last_try = None;
+                    }
+                }
+                FwdStatus::Waiting | FwdStatus::Down(_) => {
+                    let due = e.last_try.is_none_or(|t| t.elapsed() > Duration::from_secs(15));
+                    if connected && due {
+                        retry.push(e.f.local);
+                    }
+                }
+            }
+        }
+        for local in retry {
+            self.start_forward(local, cx);
+        }
     }
 
     fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -784,6 +938,7 @@ impl SshDesk {
             RightMode::Terminal => self.focus_terminal(window, cx),
             RightMode::Disk => self.refresh_disk(true, cx),
             RightMode::Video => window.focus(&self.video.read(cx).focus_handle(cx)),
+            RightMode::Transfer => {}
         }
         cx.notify();
     }
@@ -855,6 +1010,7 @@ impl SshDesk {
         self.hosts = remote::load_hosts();
         match self.tab {
             Tab::Services => self.load_services(cx),
+            Tab::Ports => self.load_listens(cx),
             Tab::Files => {
                 if let Some(cwd) = self.session().map(|s| s.cwd.clone()) {
                     self.load_dir(cwd, cx);
@@ -914,9 +1070,9 @@ fn label(text: impl Into<SharedString>) -> gpui::Div {
     div().text_xs().text_color(theme::faint()).child(text.into())
 }
 
-fn button(id: impl Into<SharedString>, text: impl Into<SharedString>, enabled: bool) -> Stateful<gpui::Div> {
+fn button(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>, enabled: bool) -> Stateful<gpui::Div> {
     let d = div()
-        .id(gpui::ElementId::Name(id.into()))
+        .id(id)
         .px_2p5()
         .py_1()
         .rounded_md()
@@ -1182,6 +1338,7 @@ impl SshDesk {
             Tab::Processes => self.render_processes(cx).into_any_element(),
             Tab::Services => self.render_services(cx).into_any_element(),
             Tab::Files => self.render_files(window, cx).into_any_element(),
+            Tab::Ports => self.render_ports(cx).into_any_element(),
         }
     }
 
@@ -1538,7 +1695,7 @@ impl SshDesk {
                     )
                     .child(div().flex_1().text_xs().text_color(theme::faint()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
                     .child(button("mkdir", "新建文件夹", true).on_click(cx.listener(|this, _, w, cx| this.open_dialog(DialogKind::NewFolder, w, cx))))
-                    .child(button("upload", "上传…", true).on_click(cx.listener(|this, _, _, cx| this.upload(cx)))),
+                    .child(button("upload", "上传…", true).on_click(cx.listener(|this, _, w, cx| this.upload(w, cx)))),
             )
             .child(
                 div().mx_6().px_3().py_2().flex().gap_3().text_xs().text_color(theme::faint()).border_b_1().border_color(theme::border())
@@ -1549,6 +1706,12 @@ impl SshDesk {
             )
             .child(
                 div().id("file-list").flex_1().overflow_y_scroll().px_6().pb_2()
+                    // 从 Finder 拖进来：放到空白处上传到当前目录
+                    .drag_over::<ExternalPaths>(|st, _, _, _| st.bg(theme::accent().opacity(0.08)))
+                    .on_drop(cx.listener({
+                        let cwd = cwd.clone();
+                        move |this, paths: &ExternalPaths, window, cx| this.enqueue_upload(paths.paths().to_vec(), cwd.clone(), window, cx)
+                    }))
                     .when(rows.is_empty(), |d| d.child(div().p_3().text_xs().text_color(theme::faint()).child(
                         if !s.files_loaded { "正在读取…" } else if s.files.is_empty() { "空目录" } else { "没有匹配的文件" })))
                     .children(rows.into_iter().enumerate().map(|(i, f)| {
@@ -1557,8 +1720,16 @@ impl SshDesk {
                         let size = f.size;
                         let active = sel.as_deref() == Some(f.name.as_str());
                         let dir = cwd.clone();
+                        let drop_dir = remote::join(&cwd, &f.name);
                         div()
                             .id(("file", i))
+                            // 拖到文件夹上：上传进该文件夹
+                            .when(is_dir, |d| {
+                                d.drag_over::<ExternalPaths>(|st, _, _, _| st.bg(theme::accent().opacity(0.25)))
+                                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                                        this.enqueue_upload(paths.paths().to_vec(), drop_dir.clone(), window, cx)
+                                    }))
+                            })
                             .px_3()
                             .py(px(5.))
                             .flex()
@@ -1603,7 +1774,7 @@ impl SshDesk {
                 div().px_6().py_2().flex().items_center().gap_2().border_t_1().border_color(theme::border())
                     .child(div().flex_1().min_w(px(0.)).text_xs().text_color(theme::faint()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(match &sel_entry {
                         Some(f) => format!("已选择：{}", f.name),
-                        None => "双击文件夹进入，双击视频 / 音频播放，双击其他文件在终端中用编辑器打开".into(),
+                        None => "双击文件夹进入，双击视频 / 音频播放，双击其他文件在终端中用编辑器打开；可从 Finder 拖入文件上传".into(),
                     }))
                     .child(button("f-cd", "在终端中打开", true).on_click(cx.listener(|this, _, window, cx| {
                         let target = match this.selected_path() {
@@ -1631,8 +1802,139 @@ impl SshDesk {
                             this.open_dialog(DialogKind::Rename(name), w, cx);
                         }
                     }))))
-                    .child(button("f-dl", "下载", has_sel).when(has_sel, |b| b.on_click(cx.listener(|this, _, _, cx| this.download_selected(cx)))))
+                    .child(button("f-dl", "下载", has_sel).when(has_sel, |b| b.on_click(cx.listener(|this, _, w, cx| this.download_selected(w, cx)))))
                     .child(button("f-del", "删除", has_sel).when(has_sel, |b| b.text_color(theme::bad()).on_click(cx.listener(|this, _, w, cx| this.delete_selected(w, cx))))),
+            )
+    }
+
+    fn render_ports(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.session().unwrap();
+        let host = self.current.clone().unwrap_or_default();
+        let mine: Vec<&FwdEntry> = self.forwards.iter().filter(|e| e.f.host == host).collect();
+        let listens = s.listens.clone();
+        let proc_of = |port: u16| -> String {
+            listens.as_ref().and_then(|l| l.as_ref()).and_then(|l| l.iter().find(|x| x.port == port)).map(|x| x.process.clone()).unwrap_or_default()
+        };
+        let forwarded: Vec<(u16, u16)> = mine.iter().map(|e| (e.f.remote, e.f.local)).collect();
+
+        let fwd_rows = mine.iter().enumerate().map(|(i, e)| {
+            let f = e.f.clone();
+            let (dot, text) = match &e.status {
+                FwdStatus::Active => (theme::ok(), "已转发".to_string()),
+                FwdStatus::Starting => (theme::warn(), "正在建立…".to_string()),
+                FwdStatus::Waiting => (theme::faint(), "等待连接服务器".to_string()),
+                FwdStatus::Down(err) => (theme::bad(), err.clone()),
+            };
+            let process = proc_of(f.remote);
+            let (url, url2, local) = (f.url(), f.url(), f.local);
+            div()
+                .id(("fwd", i))
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_xs()
+                .hover(|st| st.bg(theme::hover()))
+                .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(dot))
+                .child(
+                    div().flex_1().min_w(px(0.)).flex().flex_col().gap_0p5()
+                        .child(div().flex().items_center().gap_2().font_family("Menlo")
+                            .child(div().text_color(theme::text()).child(format!("localhost:{}", f.local)))
+                            .child(div().text_color(theme::faint()).child("→"))
+                            .child(div().text_color(theme::muted()).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                .child(format!("服务器 {}:{}", f.target, f.remote))))
+                        .child(div().text_color(if matches!(e.status, FwdStatus::Down(_)) { theme::bad() } else { theme::faint() })
+                            .overflow_hidden().whitespace_nowrap().text_ellipsis()
+                            .child(if process.is_empty() { text } else { format!("{text} · {process}") })),
+                )
+                .child(button(("fwd-open", i), "在浏览器打开", true).on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))))
+                .child(button(("fwd-copy", i), "复制地址", true).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url2.clone()));
+                    this.notify_user(format!("已复制 {url2}"), false);
+                    cx.notify();
+                })))
+                .child(button(("fwd-stop", i), "停止", true).text_color(theme::bad())
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_forward(local, cx))))
+        });
+
+        let listen_view = match &listens {
+            None => div().p_3().text_xs().text_color(theme::muted()).child("正在读取…").into_any_element(),
+            Some(None) => div().p_3().text_xs().text_color(theme::faint()).child("服务器上没有 ss 命令，无法列出端口；可以用「添加转发…」手动输入。").into_any_element(),
+            Some(Some(list)) => div().flex().flex_col()
+                .child(
+                    div().px_3().py_2().flex().gap_3().text_xs().text_color(theme::faint()).border_b_1().border_color(theme::border())
+                        .child(cell(70.).child("端口"))
+                        .child(cell(130.).child("监听地址"))
+                        .child(div().flex_1().child("进程"))
+                        .child(cell(150.).child("")),
+                )
+                .children(list.iter().enumerate().map(|(i, l)| {
+                    let existing = forwarded.iter().find(|(r, _)| *r == l.port).map(|(_, loc)| *loc);
+                    let (port, addr, host) = (l.port, l.addr.clone(), host.clone());
+                    div()
+                        .id(("listen", i))
+                        .px_3()
+                        .py(px(5.))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .text_xs()
+                        .hover(|st| st.bg(theme::hover()))
+                        .child(cell(70.).font_family("Menlo").text_color(theme::text()).child(l.port.to_string()))
+                        .child(cell(130.).font_family("Menlo").text_color(theme::muted()).child(l.addr.clone()))
+                        .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                            .text_color(if l.process.is_empty() { theme::faint() } else { theme::muted() })
+                            .child(if l.process.is_empty() { "—".to_string() } else { l.process.clone() }))
+                        .child(div().w(px(150.)).flex_shrink_0().flex().justify_end().child(match existing {
+                            Some(loc) => button(("listen-open", i), format!("打开 localhost:{loc}"), true)
+                                .text_color(theme::ok())
+                                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&format!("http://localhost:{loc}"))))
+                                .into_any_element(),
+                            None => button(("listen-fwd", i), "转发", true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let f = Forward { host: host.clone(), local: forward::pick_local(port), target: forward::target_for(&addr), remote: port };
+                                    this.add_forward(f, cx);
+                                }))
+                                .into_any_element(),
+                        }))
+                }))
+                .into_any_element(),
+        };
+
+        div()
+            .id("ports")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                card()
+                    .child(div().flex().items_center().gap_2()
+                        .child(div().flex_1().child(label("已转发的端口")))
+                        .child(button("fwd-add", "添加转发…", true).on_click(cx.listener(|this, _, w, cx| this.open_dialog(DialogKind::Forward, w, cx)))))
+                    .child(div().mt_1().text_xs().text_color(theme::faint())
+                        .child("通过已登录的 SSH 连接转发，只在本机 localhost 上可以访问。转发会被记住，下次连上服务器时自动恢复。"))
+                    .child(div().mt_2().flex().flex_col()
+                        .when(mine.is_empty(), |d| d.child(div().px_3().py_2().text_xs().text_color(theme::faint())
+                            .child("还没有转发。在下面的列表里点「转发」，或者点「添加转发…」手动输入端口。")))
+                        .children(fwd_rows)),
+            )
+            .child(
+                card()
+                    .child(div().flex().items_center().gap_2()
+                        .child(div().flex_1().child(label(match &listens {
+                            Some(Some(l)) => format!("服务器上正在监听的端口（{}）", l.len()),
+                            _ => "服务器上正在监听的端口".to_string(),
+                        })))
+                        .child(button("listen-refresh", "刷新", true).on_click(cx.listener(|this, _, _, cx| this.load_listens(cx)))))
+                    .child(div().mt_1().mb_2().text_xs().text_color(theme::faint())
+                        .child("进程名只显示当前用户能看到的；root 进程的名字需要 root 权限才能看到。"))
+                    .child(listen_view),
             )
     }
 
@@ -1691,6 +1993,7 @@ impl SshDesk {
                         .child(match (mode, &self.current) {
                             (RightMode::Disk, Some(h)) => h.clone(),
                             (RightMode::Video, _) => "空格 播放/暂停 · ← → 快退/快进 · M 静音".into(),
+                            (RightMode::Transfer, _) => "上传 / 下载".into(),
                             _ => String::new(),
                         })))
                     .when(mode == RightMode::Terminal, |d| d.child(
@@ -1758,6 +2061,7 @@ impl SshDesk {
             )
             .child(match (mode, s) {
                 (RightMode::Video, _) => div().flex_1().min_h(px(0.)).child(self.video.clone()),
+                (RightMode::Transfer, _) => div().flex_1().min_h(px(0.)).child(self.transfers.clone()),
                 (RightMode::Disk, Some(s)) => div().flex_1().min_h(px(0.)).child(self.render_disk(s, cx)),
                 (RightMode::Terminal, Some(s)) => div().flex_1().min_h(px(0.)).child(s.terminal().clone()),
                 (_, None) => div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint())
@@ -1767,6 +2071,7 @@ impl SshDesk {
 
     fn render_mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let playing = self.video.read(cx).is_open();
+        let active_transfers = self.transfers.read(cx).active();
         div().mb(px(5.)).flex_shrink_0().flex().p(px(2.)).gap(px(2.)).rounded_md().bg(theme::sidebar()).border_1().border_color(theme::border())
             .children(RightMode::ALL.into_iter().map(|m| {
                 let active = self.right_mode == m;
@@ -1785,6 +2090,9 @@ impl SshDesk {
                     .child(m.label())
                     // 后台有媒体在播放时给「播放」加个小圆点
                     .when(m == RightMode::Video && playing && !active, |d| d.child(div().size(px(5.)).rounded_full().bg(theme::accent())))
+                    .when(m == RightMode::Transfer && active_transfers > 0, |d| {
+                        d.child(div().px_1().rounded_full().bg(theme::accent()).text_color(theme::bg()).text_size(px(9.)).child(active_transfers.to_string()))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| this.set_right_mode(m, window, cx)))
             }))
     }
@@ -1931,6 +2239,7 @@ impl SshDesk {
         let (title, ok) = match &d.kind {
             DialogKind::NewFolder => ("新建文件夹".to_string(), "创建"),
             DialogKind::Rename(old) => (format!("重命名「{old}」"), "重命名"),
+            DialogKind::Forward => ("添加端口转发".to_string(), "转发"),
         };
         let cwd = self.session().map(|s| s.cwd.clone()).unwrap_or_default();
         div()
@@ -1960,7 +2269,10 @@ impl SshDesk {
                     // 点对话框本身不关闭
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
-                    .child(mono().text_color(theme::faint()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("位置：{cwd}")))
+                    .child(mono().text_color(theme::faint()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(match d.kind {
+                        DialogKind::Forward => format!("服务器：{}　本地端口留空时自动选择", self.current.clone().unwrap_or_default()),
+                        _ => format!("位置：{cwd}"),
+                    }))
                     .child(d.input.clone())
                     .child(
                         div().flex().justify_end().gap_2()
@@ -1992,6 +2304,7 @@ impl Render for SshDesk {
             .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| this.set_right_mode(RightMode::Terminal, window, cx)))
             .on_action(cx.listener(|this, _: &ShowDisk, window, cx| this.set_right_mode(RightMode::Disk, window, cx)))
             .on_action(cx.listener(|this, _: &ShowVideo, window, cx| this.set_right_mode(RightMode::Video, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowTransfers, window, cx| this.set_right_mode(RightMode::Transfer, window, cx)))
             // 拖动终端栏宽度
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 if this.resizing {
@@ -2065,6 +2378,12 @@ fn main() {
     if args.len() == 3 && args[1] == "--selftest" {
         return selftest(&args[2]);
     }
+    if args.len() == 4 && args[1] == "--selftest-forward" {
+        return forward::selftest(&args[2], args[3].parse().unwrap_or(80));
+    }
+    if args.len() == 3 && args[1] == "--selftest-transfer" {
+        return transfer::selftest(&args[2]);
+    }
     if args.len() == 4 && args[1] == "--selftest-player" {
         let (host, path) = (&args[2], &args[3]);
         let size = remote::run(host, &format!("stat -Lc %s -- {}", remote::sh_quote(path)))
@@ -2084,6 +2403,7 @@ fn main() {
             KeyBinding::new("cmd-alt-1", ShowTerminal, None),
             KeyBinding::new("cmd-alt-2", ShowDisk, None),
             KeyBinding::new("cmd-alt-3", ShowVideo, None),
+            KeyBinding::new("cmd-alt-4", ShowTransfers, None),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-b", ToggleLeft, None),
             KeyBinding::new("cmd-j", ToggleRight, None),
@@ -2114,6 +2434,7 @@ fn main() {
                     MenuItem::action("右侧栏：终端", ShowTerminal),
                     MenuItem::action("右侧栏：磁盘", ShowDisk),
                     MenuItem::action("右侧栏：播放器", ShowVideo),
+                    MenuItem::action("右侧栏：传输", ShowTransfers),
                 ],
             },
         ]);

@@ -46,38 +46,6 @@ pub fn run_privileged(host: &str, cmd: &str) -> Result<String, String> {
     ))
 }
 
-fn scp(args: Vec<String>) -> Result<(), String> {
-    let out = Command::new("scp")
-        .args(mux_args())
-        .args(["-o", "BatchMode=yes", "-r", "-p"])
-        .args(args)
-        .output()
-        .map_err(|e| format!("无法运行 scp：{e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
-}
-
-pub fn download(host: &str, remote: &str, local_dir: &Path) -> Result<PathBuf, String> {
-    let name = remote.rsplit('/').next().unwrap_or("download");
-    let mut dest = local_dir.join(name);
-    let mut n = 1;
-    while dest.exists() {
-        dest = local_dir.join(format!("{name} ({n})"));
-        n += 1;
-    }
-    scp(vec![format!("{host}:{remote}"), dest.to_string_lossy().into_owned()])?;
-    Ok(dest)
-}
-
-pub fn upload(host: &str, locals: &[PathBuf], remote_dir: &str) -> Result<(), String> {
-    let mut args: Vec<String> = locals.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    args.push(format!("{host}:{}/", remote_dir.trim_end_matches('/')));
-    scp(args)
-}
-
 // ------------------------------------------------------------------ ~/.ssh/config
 
 pub fn load_hosts() -> Vec<String> {
