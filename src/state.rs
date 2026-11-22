@@ -10,11 +10,12 @@ pub struct UiState {
     pub show_right: bool,
     pub right_w: f32,
     pub show_hidden: bool,
+    pub right_mode: String,
 }
 
 impl Default for UiState {
     fn default() -> Self {
-        Self { host: None, tab: "overview".into(), show_left: true, show_right: true, right_w: 560.0, show_hidden: true }
+        Self { host: None, tab: "overview".into(), show_left: true, show_right: true, right_w: 560.0, show_hidden: true, right_mode: "terminal".into() }
     }
 }
 
@@ -48,6 +49,7 @@ impl UiState {
                 "show_right" => st.show_right = b,
                 "right_w" => st.right_w = v.parse().unwrap_or(st.right_w),
                 "show_hidden" => st.show_hidden = b,
+                "right_mode" => st.right_mode = v.to_string(),
                 _ => {}
             }
         }
@@ -56,13 +58,14 @@ impl UiState {
 
     pub fn serialize(&self) -> String {
         format!(
-            "host={}\ntab={}\nshow_left={}\nshow_right={}\nright_w={:.0}\nshow_hidden={}\n",
+            "host={}\ntab={}\nshow_left={}\nshow_right={}\nright_w={:.0}\nshow_hidden={}\nright_mode={}\n",
             self.host.as_deref().unwrap_or(""),
             self.tab,
             self.show_left as u8,
             self.show_right as u8,
             self.right_w,
             self.show_hidden as u8,
+            self.right_mode,
         )
     }
 }
@@ -80,6 +83,7 @@ mod tests {
             show_right: true,
             right_w: 640.0,
             show_hidden: false,
+            right_mode: "disk".into(),
         };
         assert_eq!(UiState::parse(&st.serialize()), st);
         assert_eq!(UiState::parse("garbage\nright_w=abc\n"), UiState::default());

@@ -1,4 +1,6 @@
 mod input;
+mod media;
+mod player;
 mod remote;
 mod state;
 mod terminal;
@@ -15,10 +17,11 @@ use gpui::{
 };
 
 use input::{InputEvent, TextInput};
+use player::VideoView;
 use remote::{FileEntry, Proc, Service, fmt_bytes, fmt_duration, fmt_time};
 use terminal::{TerminalEvent, TerminalView};
 
-actions!(sshdesk, [Quit, ToggleLeft, ToggleRight, Refresh, NewTerminal, CloseTerminal, NextTerminal, PrevTerminal, FocusSearch]);
+actions!(sshdesk, [Quit, ToggleLeft, ToggleRight, Refresh, NewTerminal, CloseTerminal, NextTerminal, PrevTerminal, FocusSearch, ShowTerminal, ShowDisk, ShowVideo]);
 
 const TOPBAR_H: f32 = 40.0;
 const HIST: usize = 60;
@@ -59,6 +62,35 @@ impl Tab {
     }
     fn from_key(k: &str) -> Tab {
         Tab::ALL.into_iter().find(|t| t.key() == k).unwrap_or(Tab::Overview)
+    }
+}
+
+/// 右侧栏显示的内容
+#[derive(Clone, Copy, PartialEq)]
+enum RightMode {
+    Terminal,
+    Disk,
+    Video,
+}
+
+impl RightMode {
+    const ALL: [RightMode; 3] = [RightMode::Terminal, RightMode::Disk, RightMode::Video];
+    fn label(self) -> &'static str {
+        match self {
+            RightMode::Terminal => "终端",
+            RightMode::Disk => "磁盘",
+            RightMode::Video => "播放",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            RightMode::Terminal => "terminal",
+            RightMode::Disk => "disk",
+            RightMode::Video => "video",
+        }
+    }
+    fn from_key(k: &str) -> RightMode {
+        RightMode::ALL.into_iter().find(|m| m.key() == k).unwrap_or(RightMode::Terminal)
     }
 }
 
@@ -131,6 +163,12 @@ struct Session {
     files: Vec<FileEntry>,
     sel_file: Option<String>,
     files_loaded: bool,
+    disk: Option<remote::DiskInfo>,
+    all_disks: Vec<remote::Disk>,
+    disk_at: Option<(Instant, String)>,
+    disk_busy: bool,
+    du: Option<remote::DuResult>,
+    du_busy: Option<String>,
 }
 
 impl Session {
@@ -153,6 +191,8 @@ struct SshDesk {
     show_left: bool,
     show_right: bool,
     right_w: f32,
+    right_mode: RightMode,
+    video: Entity<VideoView>,
     resizing: bool,
     notice: Option<Notice>,
     show_hidden: bool,
@@ -206,6 +246,12 @@ impl SshDesk {
             show_left: saved.show_left,
             show_right: saved.show_right,
             right_w: saved.right_w.clamp(320.0, 1600.0),
+            // 播放器不会自动恢复，所以不把右侧栏停在空的播放页上
+            right_mode: match RightMode::from_key(&saved.right_mode) {
+                RightMode::Video => RightMode::Terminal,
+                m => m,
+            },
+            video: cx.new(VideoView::new),
             resizing: false,
             notice: None,
             show_hidden: saved.show_hidden,
@@ -225,6 +271,7 @@ impl SshDesk {
             show_right: self.show_right,
             right_w: self.right_w,
             show_hidden: self.show_hidden,
+            right_mode: self.right_mode.key().into(),
         }
     }
 
@@ -313,6 +360,12 @@ impl SshDesk {
                     files: vec![],
                     sel_file: None,
                     files_loaded: false,
+                    disk: None,
+                    all_disks: vec![],
+                    disk_at: None,
+                    disk_busy: false,
+                    du: None,
+                    du_busy: None,
                 },
             );
         }
@@ -349,6 +402,7 @@ impl SshDesk {
             s.active_term = s.terminals.len() - 1;
         }
         self.show_right = true;
+        self.right_mode = RightMode::Terminal;
         self.focus_terminal(window, cx);
         cx.notify();
     }
@@ -398,6 +452,9 @@ impl SshDesk {
     /// 定时刷新：概览和进程页
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.save_state();
+        if self.show_right && self.right_mode == RightMode::Disk {
+            self.refresh_disk(false, cx);
+        }
         if let Some(n) = &self.notice {
             if n.at.elapsed() > Duration::from_secs(4) {
                 self.notice = None;
@@ -553,9 +610,12 @@ impl SshDesk {
                     s.sel_file = select.filter(|n| files.iter().any(|f| &f.name == n));
                     s.files = files;
                     s.files_loaded = true;
-                    // 换了目录就清空过滤条件
+                    // 换了目录就清空过滤条件，磁盘面板跟着刷新
                     if moved && app.current.as_deref() == Some(host) {
                         app.search.files.update(cx, |i, cx| i.set_text("", None, cx));
+                        if app.show_right && app.right_mode == RightMode::Disk {
+                            app.refresh_disk(true, cx);
+                        }
                     }
                 }
                 Err(e) => app.notify_user(format!("无法打开目录：{e}"), true),
@@ -708,10 +768,87 @@ impl SshDesk {
         let Some(s) = self.session() else { return };
         let term = s.terminal().clone();
         self.show_right = true;
+        self.right_mode = RightMode::Terminal;
         term.update(cx, |t, cx| t.send_line(&line, cx));
         let fh = term.read(cx).focus_handle(cx);
         window.focus(&fh);
         cx.notify();
+    }
+
+    // ---------------------------------------------------------------- 右侧栏：磁盘 / 播放
+
+    fn set_right_mode(&mut self, mode: RightMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.right_mode = mode;
+        self.show_right = true;
+        match mode {
+            RightMode::Terminal => self.focus_terminal(window, cx),
+            RightMode::Disk => self.refresh_disk(true, cx),
+            RightMode::Video => window.focus(&self.video.read(cx).focus_handle(cx)),
+        }
+        cx.notify();
+    }
+
+    /// 读取「文件」页当前目录所在的磁盘；目录没变时最多 10 秒刷新一次
+    fn refresh_disk(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut() else { return };
+        if !s.connected || s.disk_busy {
+            return;
+        }
+        let cwd = s.cwd.clone();
+        let fresh = s.disk_at.as_ref().is_some_and(|(t, dir)| dir == &cwd && t.elapsed() < Duration::from_secs(10));
+        if fresh && !force {
+            return;
+        }
+        s.disk_busy = true;
+        self.run(false, remote::disk_panel_cmd(&cwd), cx, Box::new(move |app, host, res, _| {
+            let Some(s) = app.sessions.get_mut(host) else { return };
+            s.disk_busy = false;
+            s.disk_at = Some((Instant::now(), cwd));
+            if let Ok(out) = res {
+                let (cur, all) = remote::parse_disk_panel(&out);
+                s.disk = cur;
+                s.all_disks = all;
+            }
+        }));
+    }
+
+    /// 统计文件夹里每一项的大小
+    fn run_du(&mut self, dir: String, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut() else { return };
+        if s.du_busy.is_some() {
+            return;
+        }
+        s.du_busy = Some(dir.clone());
+        self.run(false, remote::du_cmd(&dir), cx, Box::new(|app, host, res, _| {
+            let Some(s) = app.sessions.get_mut(host) else { return };
+            s.du_busy = None;
+            match res {
+                Ok(out) => s.du = Some(remote::parse_du(&out)),
+                Err(e) => app.notify_user(format!("统计失败：{e}"), true),
+            }
+        }));
+    }
+
+    /// 在右侧播放器里播放服务器上的文件（边读边播）
+    fn play_remote(&mut self, path: String, size: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.current.clone() else { return };
+        let name = path.rsplit('/').next().unwrap_or("").to_string();
+        if media::is_unsupported_video(&name) {
+            self.notify_user("macOS 自带解码器不支持这种格式（mkv / webm / avi 等），可以下载后用 IINA 或 VLC 打开", true);
+            cx.notify();
+            return;
+        }
+        match media::register(&host, &path, size) {
+            Ok(url) => {
+                let audio = media::mime_for(&name).is_some_and(|m| m.starts_with("audio/"));
+                self.video.update(cx, |v, cx| v.open(&url, false, name, format!("{host}:{path}"), audio, cx));
+                self.set_right_mode(RightMode::Video, window, cx);
+            }
+            Err(e) => {
+                self.notify_user(e, true);
+                cx.notify();
+            }
+        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -1417,6 +1554,7 @@ impl SshDesk {
                     .children(rows.into_iter().enumerate().map(|(i, f)| {
                         let name = f.name.clone();
                         let is_dir = f.is_dir;
+                        let size = f.size;
                         let active = sel.as_deref() == Some(f.name.as_str());
                         let dir = cwd.clone();
                         div()
@@ -1446,6 +1584,8 @@ impl SshDesk {
                                 if ev.click_count() >= 2 {
                                     if is_dir {
                                         this.load_dir(remote::join(&dir, &name), cx);
+                                    } else if media::mime_for(&name).is_some() || media::is_unsupported_video(&name) {
+                                        this.play_remote(remote::join(&dir, &name), size, window, cx);
                                     } else {
                                         let p = remote::join(&dir, &name);
                                         this.send_to_terminal(format!("${{EDITOR:-vi}} {}", remote::sh_quote(&p)), window, cx);
@@ -1463,7 +1603,7 @@ impl SshDesk {
                 div().px_6().py_2().flex().items_center().gap_2().border_t_1().border_color(theme::border())
                     .child(div().flex_1().min_w(px(0.)).text_xs().text_color(theme::faint()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(match &sel_entry {
                         Some(f) => format!("已选择：{}", f.name),
-                        None => "双击文件夹进入，双击文件在终端中用编辑器打开".into(),
+                        None => "双击文件夹进入，双击视频 / 音频播放，双击其他文件在终端中用编辑器打开".into(),
                     }))
                     .child(button("f-cd", "在终端中打开", true).on_click(cx.listener(|this, _, window, cx| {
                         let target = match this.selected_path() {
@@ -1479,6 +1619,13 @@ impl SshDesk {
                             this.send_to_terminal(format!("${{EDITOR:-vi}} {}", remote::sh_quote(&p)), window, cx);
                         }
                     }))))
+                    .when_some(sel_entry.as_ref().filter(|f| !f.is_dir && media::mime_for(&f.name).is_some()).map(|f| f.size), |d, size| {
+                        d.child(button("f-play", "播放", true).text_color(theme::accent()).on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some((p, _)) = this.selected_path() {
+                                this.play_remote(p, size, window, cx);
+                            }
+                        })))
+                    })
                     .child(button("f-rename", "重命名", has_sel).when(has_sel, |b| b.on_click(cx.listener(|this, _, w, cx| {
                         if let Some(name) = this.session().and_then(|s| s.sel_file.clone()) {
                             this.open_dialog(DialogKind::Rename(name), w, cx);
@@ -1492,6 +1639,7 @@ impl SshDesk {
     fn render_right(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.session();
         let resizing = self.resizing;
+        let mode = self.right_mode;
         // 标签栏：每个标签是一条独立的 SSH 会话（复用同一连接，无需重复登录）
         let tabs: Vec<(usize, String, bool, bool)> = s
             .map(|s| {
@@ -1537,8 +1685,15 @@ impl SshDesk {
             .child(
                 div().h(px(TOPBAR_H)).flex_shrink_0().pl_2().pr_2().flex().items_end().gap_1().border_b_1().border_color(theme::border())
                     .window_control_area(WindowControlArea::Drag)
-                    .when(s.is_none(), |d| d.items_center().child(div().px_1().text_sm().text_color(theme::muted()).child("终端")))
-                    .child(
+                    .child(self.render_mode_switch(cx))
+                    .when(mode != RightMode::Terminal, |d| d.child(div().flex_1().mb(px(9.)).pl_1().text_xs().text_color(theme::faint())
+                        .overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .child(match (mode, &self.current) {
+                            (RightMode::Disk, Some(h)) => h.clone(),
+                            (RightMode::Video, _) => "空格 播放/暂停 · ← → 快退/快进 · M 静音".into(),
+                            _ => String::new(),
+                        })))
+                    .when(mode == RightMode::Terminal, |d| d.child(
                         div().id("term-tabs").flex_1().min_w(px(0.)).h_full().flex().items_end().gap_1().overflow_x_scroll()
                             .children(tabs.into_iter().map(|(i, title, active, exited)| {
                                 div()
@@ -1594,17 +1749,180 @@ impl SshDesk {
                                         .on_click(cx.listener(|this, _, window, cx| this.new_terminal(window, cx))),
                                 )
                             }),
-                    )
+                    ))
                     .child(div().id("hide-right").mb_1().w(px(24.)).h(px(24.)).flex().items_center().justify_center()
                         .rounded_md().text_sm().text_color(theme::faint()).cursor_pointer()
                         .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
                         .child("⇥")
                         .on_click(cx.listener(|this, _, _, cx| { this.show_right = false; cx.notify(); }))),
             )
-            .child(match s {
-                Some(s) => div().flex_1().min_h(px(0.)).child(s.terminal().clone()),
-                None => div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint()).child("选择服务器后在这里打开 SSH 终端"),
+            .child(match (mode, s) {
+                (RightMode::Video, _) => div().flex_1().min_h(px(0.)).child(self.video.clone()),
+                (RightMode::Disk, Some(s)) => div().flex_1().min_h(px(0.)).child(self.render_disk(s, cx)),
+                (RightMode::Terminal, Some(s)) => div().flex_1().min_h(px(0.)).child(s.terminal().clone()),
+                (_, None) => div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint())
+                    .child(if mode == RightMode::Disk { "选择服务器后在这里查看磁盘占用" } else { "选择服务器后在这里打开 SSH 终端" }),
             })
+    }
+
+    fn render_mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let playing = self.video.read(cx).is_open();
+        div().mb(px(5.)).flex_shrink_0().flex().p(px(2.)).gap(px(2.)).rounded_md().bg(theme::sidebar()).border_1().border_color(theme::border())
+            .children(RightMode::ALL.into_iter().map(|m| {
+                let active = self.right_mode == m;
+                div()
+                    .id(gpui::ElementId::Name(format!("mode-{}", m.key()).into()))
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(theme::selected()).text_color(theme::text()))
+                    .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.text_color(theme::text())))
+                    .child(m.label())
+                    // 后台有媒体在播放时给「播放」加个小圆点
+                    .when(m == RightMode::Video && playing && !active, |d| d.child(div().size(px(5.)).rounded_full().bg(theme::accent())))
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_right_mode(m, window, cx)))
+            }))
+    }
+
+    fn render_disk(&self, s: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+        let cwd = s.cwd.clone();
+        let cur_mount = s.disk.as_ref().map(|d| d.mount.clone());
+        let section = |t: &'static str| div().mt_5().mb_2().text_xs().text_color(theme::faint()).child(t);
+
+        // 当前目录所在磁盘
+        let current = match &s.disk {
+            None => card().child(div().text_xs().text_color(theme::muted()).child(if s.connected { "正在读取…" } else { "等待连接…" })),
+            Some(d) => {
+                let p = pct(d.used, d.total);
+                card()
+                    .child(label("当前目录所在磁盘"))
+                    .child(div().mt_1().flex().items_end().gap_3()
+                        .child(div().flex_1().min_w(px(0.)).font_family("Menlo").text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme::text())
+                            .overflow_hidden().whitespace_nowrap().text_ellipsis().child(d.mount.clone()))
+                        .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(theme::level(p)).child(format!("{p:.1}%"))))
+                    .child(div().mt_2().h(px(10.)).w_full().rounded_full().bg(theme::track())
+                        .child(div().h_full().rounded_full().bg(theme::level(p)).w(gpui::relative((p / 100.0).clamp(0.0, 1.0)))))
+                    .child(div().mt_2().flex().gap_4().text_xs()
+                        .child(div().text_color(theme::text()).child(format!("已用 {}", fmt_bytes(d.used as f64))))
+                        .child(div().text_color(theme::ok()).child(format!("可用 {}", fmt_bytes(d.avail as f64))))
+                        .child(div().text_color(theme::muted()).child(format!("共 {}", fmt_bytes(d.total as f64)))))
+                    .child(mono().mt_2().text_color(theme::faint()).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .child(format!("{} · 目录 {}", d.device, d.dir)))
+            }
+        };
+
+        // 所有磁盘，点击跳到「文件」页对应位置
+        let all = s.all_disks.iter().enumerate().map(|(i, d)| {
+            let p = pct(d.used, d.total);
+            let active = cur_mount.as_deref() == Some(d.mount.as_str());
+            let mount = d.mount.clone();
+            div()
+                .id(("disk", i))
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(active, |e| e.bg(theme::selected()))
+                .when(!active, |e| e.hover(|st| st.bg(theme::hover())))
+                .child(div().flex().justify_between().gap_2()
+                    .child(mono().text_color(theme::text()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(d.mount.clone()))
+                    .child(div().flex_shrink_0().text_xs().text_color(theme::muted())
+                        .child(format!("{} / {} · {p:.0}%", fmt_bytes(d.used as f64), fmt_bytes(d.total as f64)))))
+                .child(bar(p, theme::level(p)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_tab(Tab::Files, cx);
+                    this.load_dir(mount.clone(), cx);
+                }))
+        });
+
+        // 文件夹占用
+        let busy = s.du_busy.clone();
+        let du = s.du.clone();
+        let target = du.as_ref().map(|r| r.dir.clone()).unwrap_or_else(|| cwd.clone());
+        let disk_used = s.disk.as_ref().map(|d| d.used).unwrap_or(0);
+        let analyze_dir = cwd.clone();
+        let du_view = match (&busy, &du) {
+            (Some(dir), _) => div().p_3().text_xs().text_color(theme::muted()).child(format!("正在统计 {dir} …（最多 60 秒）")),
+            (None, None) => div().p_3().text_xs().text_color(theme::faint())
+                .child("统计当前文件夹里每个文件和子文件夹占用的空间（du，只统计本磁盘，最多 60 秒）。点击子文件夹可以继续往下看。"),
+            (None, Some(r)) => {
+                let max = r.items.first().map(|x| x.size).unwrap_or(0);
+                let shown = 30;
+                let rest: u64 = r.items.iter().skip(shown).map(|x| x.size).sum();
+                let dir = r.dir.clone();
+                div().flex().flex_col()
+                    .child(div().px_3().pb_2().text_xs().text_color(theme::muted()).child(format!(
+                        "共 {}{}{}",
+                        fmt_bytes(r.total as f64),
+                        if disk_used > 0 { format!("，占磁盘已用空间的 {:.1}%", pct(r.total, disk_used)) } else { String::new() },
+                        if r.partial { " · 超时或部分无权限，结果可能不完整" } else { "" },
+                    )))
+                    .when(r.items.is_empty(), |d| d.child(div().px_3().text_xs().text_color(theme::faint()).child("空文件夹")))
+                    .children(r.items.iter().take(shown).enumerate().map(|(i, it)| {
+                        let share = pct(it.size, r.total);
+                        let path = remote::join(&dir, &it.name);
+                        let is_dir = it.is_dir;
+                        div()
+                            .id(("du", i))
+                            .px_3()
+                            .py(px(4.))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .when(is_dir, |d| d.cursor_pointer().hover(|st| st.bg(theme::hover())))
+                            .child(div().w(px(12.)).flex_shrink_0().text_color(if is_dir { theme::accent() } else { theme::faint() }).child(if is_dir { "▸" } else { "·" }))
+                            .child(div().w(px(150.)).flex_shrink_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                .text_color(if is_dir { theme::text() } else { theme::muted() }).child(it.name.clone()))
+                            .child(div().flex_1().min_w(px(40.)).h(px(6.)).rounded_full().bg(theme::track())
+                                .child(div().h_full().rounded_full().bg(if is_dir { theme::accent() } else { theme::muted() })
+                                    .w(gpui::relative(if max > 0 { it.size as f32 / max as f32 } else { 0.0 }))))
+                            .child(div().w(px(70.)).flex_shrink_0().text_right().font_family("Menlo").text_color(theme::text()).child(fmt_bytes(it.size as f64)))
+                            .child(div().w(px(44.)).flex_shrink_0().text_right().font_family("Menlo").text_color(theme::faint()).child(format!("{share:.1}%")))
+                            .when(is_dir, |d| d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_dir(path.clone(), cx);
+                                this.run_du(path.clone(), cx);
+                            })))
+                    }))
+                    .when(rest > 0, |d| d.child(div().px_3().py_1().text_xs().text_color(theme::faint())
+                        .child(format!("其余 {} 项共 {}", r.items.len() - shown, fmt_bytes(rest as f64)))))
+            }
+        };
+        let can_up = du.as_ref().is_some_and(|r| r.dir != "/") && busy.is_none();
+        let up_dir = remote::parent(&target);
+
+        div()
+            .id("disk-panel")
+            .size_full()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .child(current)
+            .child(section("所有磁盘（点击在「文件」中打开）"))
+            .children(all)
+            .child(
+                div().mt_5().mb_2().flex().items_center().gap_2()
+                    .child(div().flex_shrink_0().text_xs().text_color(theme::faint()).child("文件夹占用"))
+                    .child(mono().flex_1().min_w(px(0.)).text_color(theme::muted()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(target))
+                    .child(button("du-up", "↑ 上一级", can_up).when(can_up, |b| b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.load_dir(up_dir.clone(), cx);
+                        this.run_du(up_dir.clone(), cx);
+                    }))))
+                    .child(button("du-run", if du.is_some() { "分析当前目录" } else { "开始分析" }, busy.is_none()).when(busy.is_none(), |b| {
+                        b.on_click(cx.listener(move |this, _, _, cx| this.run_du(analyze_dir.clone(), cx)))
+                    })),
+            )
+            .child(du_view)
     }
 }
 
@@ -1671,6 +1989,9 @@ impl Render for SshDesk {
             .on_action(cx.listener(|this, _: &NextTerminal, window, cx| this.switch_terminal(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTerminal, window, cx| this.switch_terminal(-1, window, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| this.set_right_mode(RightMode::Terminal, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowDisk, window, cx| this.set_right_mode(RightMode::Disk, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowVideo, window, cx| this.set_right_mode(RightMode::Video, window, cx)))
             // 拖动终端栏宽度
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 if this.resizing {
@@ -1744,10 +2065,25 @@ fn main() {
     if args.len() == 3 && args[1] == "--selftest" {
         return selftest(&args[2]);
     }
+    if args.len() == 4 && args[1] == "--selftest-player" {
+        let (host, path) = (&args[2], &args[3]);
+        let size = remote::run(host, &format!("stat -Lc %s -- {}", remote::sh_quote(path)))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        match media::register(host, path, size) {
+            Ok(url) => player::selftest(&url, false),
+            Err(e) => println!("{e}"),
+        }
+        return;
+    }
     Application::new().run(|cx: &mut App| {
         input::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-f", FocusSearch, None),
+            KeyBinding::new("cmd-alt-1", ShowTerminal, None),
+            KeyBinding::new("cmd-alt-2", ShowDisk, None),
+            KeyBinding::new("cmd-alt-3", ShowVideo, None),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-b", ToggleLeft, None),
             KeyBinding::new("cmd-j", ToggleRight, None),
@@ -1774,6 +2110,10 @@ fn main() {
                     MenuItem::action("关闭终端标签", CloseTerminal),
                     MenuItem::action("下一个标签", NextTerminal),
                     MenuItem::action("上一个标签", PrevTerminal),
+                    MenuItem::separator(),
+                    MenuItem::action("右侧栏：终端", ShowTerminal),
+                    MenuItem::action("右侧栏：磁盘", ShowDisk),
+                    MenuItem::action("右侧栏：播放器", ShowVideo),
                 ],
             },
         ]);
@@ -1796,9 +2136,12 @@ fn main() {
                     let args: Vec<String> = std::env::args().skip(1).collect();
                     let mut it = args.iter();
                     let mut host = None;
+                    let mut play = None;
                     while let Some(a) = it.next() {
                         if a == "--tab" {
                             app.tab = Tab::from_key(it.next().map(|s| s.as_str()).unwrap_or(""));
+                        } else if a == "--play" {
+                            play = it.next().cloned();
                         } else {
                             host = Some(a.clone());
                         }
@@ -1806,7 +2149,15 @@ fn main() {
                     // 没有指定主机时，恢复上次打开的服务器
                     let host = host.or_else(|| app.saved.host.clone().filter(|h| app.hosts.contains(h)));
                     if let Some(h) = host {
-                        app.select_host(h, window, cx);
+                        app.select_host(h.clone(), window, cx);
+                        // --play 远程路径：启动后直接在右侧播放（调试用）
+                        if let Some(p) = play {
+                            let size = remote::run(&h, &format!("stat -Lc %s -- {}", remote::sh_quote(&p)))
+                                .ok()
+                                .and_then(|s| s.trim().parse().ok())
+                                .unwrap_or(0);
+                            app.play_remote(p, size, window, cx);
+                        }
                     }
                     app
                 })

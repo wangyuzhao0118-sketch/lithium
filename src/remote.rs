@@ -124,6 +124,8 @@ fn parse_config(path: &Path, home: &Path, out: &mut Vec<String>, depth: u8) {
 
 // ------------------------------------------------------------------ 系统状态
 
+const DF_ALL: &str = "df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null";
+
 pub const STATS_CMD: &str = "head -1 /proc/stat; echo @@; cat /proc/meminfo; echo @@; cat /proc/loadavg; echo @@; \
 cat /proc/uptime; echo @@; df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null; echo @@; \
 cat /proc/net/dev; echo @@; hostname; uname -sr; nproc";
@@ -179,16 +181,7 @@ pub fn parse_stats(s: &str) -> Result<RawStats, String> {
         r.load = [l[0], l[1], l[2]];
     }
     r.uptime = sec[3].split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
-    for line in sec[4].lines().skip(1) {
-        let p: Vec<&str> = line.split_whitespace().collect();
-        if p.len() >= 6 {
-            r.disks.push(Disk {
-                mount: p[5..].join(" "),
-                total: p[1].parse().unwrap_or(0),
-                used: p[2].parse().unwrap_or(0),
-            });
-        }
-    }
+    r.disks = parse_disks(sec[4]);
     for line in sec[5].lines().skip(2) {
         let Some((iface, rest)) = line.split_once(':') else { continue };
         if iface.trim() == "lo" {
@@ -205,6 +198,17 @@ pub fn parse_stats(s: &str) -> Result<RawStats, String> {
     r.kernel = tail.next().unwrap_or("").to_string();
     r.cores = tail.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
     Ok(r)
+}
+
+/// 解析 `df -P -B1` 的输出（含表头）
+pub fn parse_disks(s: &str) -> Vec<Disk> {
+    s.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            (p.len() >= 6).then(|| Disk { mount: p[5..].join(" "), total: p[1].parse().unwrap_or(0), used: p[2].parse().unwrap_or(0) })
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------ 进程
@@ -310,7 +314,7 @@ pub struct FileEntry {
 }
 
 pub fn list_cmd(path: &str) -> String {
-    let cd = if path == "~" { "cd ~".to_string() } else { format!("cd -- {}", sh_quote(path)) };
+    let cd = cd_cmd(path);
     // %y 类型, %Y 链接目标类型
     format!("{cd} && pwd && find . -mindepth 1 -maxdepth 1 -printf '%y\\t%Y\\t%s\\t%T@\\t%M\\t%f\\n'")
 }
@@ -337,6 +341,99 @@ pub fn parse_ls(s: &str) -> (String, Vec<FileEntry>) {
         .collect();
     v.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     (cwd, v)
+}
+
+fn cd_cmd(path: &str) -> String {
+    if path == "~" { "cd ~".to_string() } else { format!("cd -- {}", sh_quote(path)) }
+}
+
+// ------------------------------------------------------------------ 磁盘占用
+
+/// 目录所在的文件系统
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiskInfo {
+    pub dir: String,
+    pub device: String,
+    pub total: u64,
+    pub used: u64,
+    pub avail: u64,
+    pub mount: String,
+}
+
+pub fn df_cmd(path: &str) -> String {
+    format!("{} && pwd && df -P -B1 .", cd_cmd(path))
+}
+
+/// 磁盘面板：当前目录所在磁盘 + 所有磁盘
+pub fn disk_panel_cmd(path: &str) -> String {
+    format!("{{ {}; }}; echo @@; {DF_ALL}", df_cmd(path))
+}
+
+pub fn parse_disk_panel(s: &str) -> (Option<DiskInfo>, Vec<Disk>) {
+    let (a, b) = s.split_once("@@\n").unwrap_or((s, ""));
+    (parse_df(a), parse_disks(b))
+}
+
+pub fn parse_df(s: &str) -> Option<DiskInfo> {
+    let mut lines = s.lines();
+    let dir = lines.next()?.to_string();
+    // 第二行是表头；设备名过长时 df -P 也保证一行
+    let p: Vec<&str> = lines.nth(1)?.split_whitespace().collect();
+    if p.len() < 6 {
+        return None;
+    }
+    Some(DiskInfo {
+        dir,
+        device: p[0].to_string(),
+        total: p[1].parse().ok()?,
+        used: p[2].parse().ok()?,
+        avail: p[3].parse().ok()?,
+        mount: p[5..].join(" "),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DuItem {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DuResult {
+    pub dir: String,
+    pub items: Vec<DuItem>,
+    pub total: u64,
+    /// 超时被中断，结果不完整
+    pub partial: bool,
+}
+
+/// 逐项统计当前文件夹下每个文件 / 子文件夹的大小（不跨文件系统），最多 60 秒
+pub fn du_cmd(path: &str) -> String {
+    let script = "for f in * .[!.]* ..?*; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
+if [ -d \"$f\" ] && [ ! -L \"$f\" ]; then t=d; else t=f; fi; \
+s=$(du -sxB1 -- \"$f\" 2>/dev/null | cut -f1); printf '%s\\t%s\\t%s\\n' \"$t\" \"${s:-0}\" \"$f\"; done";
+    format!("{} && pwd && timeout 60 nice sh -c {}; echo \"@@END $?\"", cd_cmd(path), sh_quote(script))
+}
+
+pub fn parse_du(s: &str) -> DuResult {
+    let mut lines = s.lines();
+    let dir = lines.next().unwrap_or("").to_string();
+    let mut items = Vec::new();
+    let mut partial = false;
+    for l in lines {
+        if let Some(code) = l.strip_prefix("@@END ") {
+            partial = code.trim() != "0";
+            continue;
+        }
+        let p: Vec<&str> = l.splitn(3, '\t').collect();
+        if p.len() == 3 {
+            items.push(DuItem { name: p[2].to_string(), is_dir: p[0] == "d", size: p[1].parse().unwrap_or(0) });
+        }
+    }
+    items.sort_by(|a, b| b.size.cmp(&a.size).then(a.name.cmp(&b.name)));
+    let total = items.iter().map(|i| i.size).sum();
+    DuResult { dir, items, total, partial }
 }
 
 pub fn join(dir: &str, name: &str) -> String {
@@ -444,6 +541,21 @@ mod tests {
         assert_eq!(parent("/home"), "/");
         assert_eq!(join("/", "etc"), "/etc");
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn disk() {
+        let d = parse_df("/data/x\nFilesystem 1-blocks Used Available Capacity Mounted on\n/dev/sdb1 1000 400 600 40% /data\n").unwrap();
+        assert_eq!((d.dir.as_str(), d.mount.as_str(), d.total, d.used, d.avail), ("/data/x", "/data", 1000, 400, 600));
+        let r = parse_du("/data/x\nd\t300\tlogs\nf\t500\tbig file.bin\nd\t0\t.cache\n@@END 124\n");
+        assert_eq!(r.items[0].name, "big file.bin");
+        assert_eq!(r.total, 800);
+        assert!(r.partial && r.items[1].is_dir);
+        assert!(!parse_du("/a\n@@END 0\n").partial);
+        let (cur, all) = parse_disk_panel("/home\nH\n/dev/sda1 100 50 50 50% /\n@@\nH\n/dev/sda1 100 50 50 50% /\n/dev/sdb1 10 1 9 10% /data\n");
+        assert_eq!(cur.unwrap().mount, "/");
+        assert_eq!(all.len(), 2);
+        assert!(du_cmd("~").starts_with("cd ~ && pwd && timeout 60 nice sh -c '"));
     }
 
     #[test]

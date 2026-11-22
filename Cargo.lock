@@ -4490,9 +4490,12 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "chrono",
+ "core-foundation 0.10.0",
+ "core-video",
  "dirs 7.0.0",
  "futures",
  "gpui",
+ "objc",
  "portable-pty",
 ]
 
