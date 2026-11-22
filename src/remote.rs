@@ -24,14 +24,20 @@ pub fn sh_quote(s: &str) -> String {
 
 /// 在远程执行一条 shell 命令（阻塞，在后台线程调用）
 pub fn run(host: &str, cmd: &str) -> Result<String, String> {
+    run_bytes(host, cmd).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// 和 `run` 一样，但返回原始字节（预览二进制文件、图片时用）
+pub fn run_bytes(host: &str, cmd: &str) -> Result<Vec<u8>, String> {
     let out = Command::new("ssh")
         .args(mux_args())
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, "--"])
         .arg(format!("LC_ALL=C; export LC_ALL; {cmd}"))
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("无法运行 ssh：{e}"))?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out.stdout)
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(if err.is_empty() { format!("命令失败（退出码 {:?}）", out.status.code()) } else { err })

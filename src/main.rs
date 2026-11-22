@@ -3,6 +3,7 @@ mod forward;
 mod input;
 mod media;
 mod player;
+mod preview;
 mod remote;
 mod state;
 mod terminal;
@@ -10,24 +11,27 @@ mod theme;
 mod transfer;
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, Focusable, FontWeight, Hsla, KeyBinding,
-    Menu, MenuItem, PathPromptOptions, PromptLevel, SharedString, Stateful, Subscription, Task, TitlebarOptions,
-    Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, size,
+    FocusHandle, Menu, MenuItem, PathPromptOptions, PromptLevel, ScrollStrategy, SharedString, Stateful, Subscription, Task, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, size, uniform_list,
 };
 
 use input::{InputEvent, TextInput};
 use docker::{Container, DockerList};
 use forward::Forward;
 use player::VideoView;
+use preview::{PreviewEvent, PreviewView};
 use transfer::{TransferDone, Transfers};
 use remote::{FileEntry, Proc, Service, fmt_bytes, fmt_duration, fmt_time};
 use terminal::{TerminalEvent, TerminalView};
 
-actions!(sshdesk, [Quit, ToggleLeft, ToggleRight, Refresh, NewTerminal, CloseTerminal, NextTerminal, PrevTerminal, FocusSearch, ShowTerminal, ShowDisk, ShowVideo, ShowTransfers]);
+actions!(sshdesk, [Quit, ToggleLeft, ToggleRight, Refresh, NewTerminal, CloseTerminal, NextTerminal, PrevTerminal, FocusSearch, ShowTerminal, ShowDisk, ShowVideo, ShowTransfers, ShowPreview]);
+actions!(files, [FileUp, FileDown, FileOpen, FileParent, FilePreview]);
 
 const TOPBAR_H: f32 = 40.0;
 const HIST: usize = 60;
@@ -86,16 +90,18 @@ enum RightMode {
     Disk,
     Video,
     Transfer,
+    Preview,
 }
 
 impl RightMode {
-    const ALL: [RightMode; 4] = [RightMode::Terminal, RightMode::Disk, RightMode::Video, RightMode::Transfer];
+    const ALL: [RightMode; 5] = [RightMode::Terminal, RightMode::Preview, RightMode::Disk, RightMode::Video, RightMode::Transfer];
     fn label(self) -> &'static str {
         match self {
             RightMode::Terminal => "终端",
             RightMode::Disk => "磁盘",
             RightMode::Video => "播放",
             RightMode::Transfer => "传输",
+            RightMode::Preview => "预览",
         }
     }
     fn key(self) -> &'static str {
@@ -104,6 +110,7 @@ impl RightMode {
             RightMode::Disk => "disk",
             RightMode::Video => "video",
             RightMode::Transfer => "transfer",
+            RightMode::Preview => "preview",
         }
     }
     fn from_key(k: &str) -> RightMode {
@@ -250,7 +257,13 @@ struct SshDesk {
     right_mode: RightMode,
     video: Entity<VideoView>,
     transfers: Entity<Transfers>,
+    preview: Entity<PreviewView>,
     forwards: Vec<FwdEntry>,
+    /// 文件列表的焦点（上下键选择、回车打开、空格预览）
+    files_focus: FocusHandle,
+    procs_scroll: UniformListScrollHandle,
+    svc_scroll: UniformListScrollHandle,
+    files_scroll: UniformListScrollHandle,
     resizing: bool,
     notice: Option<Notice>,
     show_hidden: bool,
@@ -300,6 +313,16 @@ impl SshDesk {
         let transfers = cx.new(Transfers::new);
         let mut subs: Vec<Subscription> = subs;
         subs.push(cx.subscribe(&transfers, |this, _, ev: &TransferDone, cx| this.on_transfer_done(ev, cx)));
+        let preview = cx.new(PreviewView::new);
+        subs.push(cx.subscribe_in(&preview, window, |this, _, ev: &PreviewEvent, window, cx| match ev {
+            PreviewEvent::Edit(p) => this.send_to_terminal(format!("${{EDITOR:-vi}} {}", remote::sh_quote(p)), window, cx),
+            PreviewEvent::Download(p) => {
+                let Some(host) = this.current.clone() else { return };
+                let dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
+                this.transfers.update(cx, |t, cx| t.download(&host, p, dir, cx));
+                this.set_right_mode(RightMode::Transfer, window, cx);
+            }
+        }));
         Self {
             hosts: remote::load_hosts(),
             sessions: HashMap::new(),
@@ -315,6 +338,11 @@ impl SshDesk {
             },
             video: cx.new(VideoView::new),
             transfers,
+            preview,
+            files_focus: cx.focus_handle(),
+            procs_scroll: UniformListScrollHandle::new(),
+            svc_scroll: UniformListScrollHandle::new(),
+            files_scroll: UniformListScrollHandle::new(),
             forwards: forward::load()
                 .into_iter()
                 .map(|f| FwdEntry { f, status: FwdStatus::Waiting, last_try: None })
@@ -443,8 +471,12 @@ impl SshDesk {
                 },
             );
         }
+        if self.current.as_ref() != Some(&host) {
+            self.preview.update(cx, |p, cx| p.clear(cx));
+        }
         self.current = Some(host.clone());
         self.focus_terminal(window, cx);
+        self.sync_preview(cx);
         self.tick(cx);
         self.on_tab_enter(cx);
         cx.notify();
@@ -690,6 +722,7 @@ impl SshDesk {
                     s.files_loaded = true;
                     // 换了目录就清空过滤条件，磁盘面板跟着刷新
                     if moved && app.current.as_deref() == Some(host) {
+                        app.files_scroll.scroll_to_item(0, ScrollStrategy::Top);
                         app.search.files.update(cx, |i, cx| i.set_text("", None, cx));
                         if app.show_right && app.right_mode == RightMode::Disk {
                             app.refresh_disk(true, cx);
@@ -697,6 +730,9 @@ impl SshDesk {
                     }
                 }
                 Err(e) => app.notify_user(format!("无法打开目录：{e}"), true),
+            }
+            if app.current.as_deref() == Some(host) {
+                app.sync_preview(cx);
             }
         }));
     }
@@ -1051,7 +1087,82 @@ impl SshDesk {
             RightMode::Disk => self.refresh_disk(true, cx),
             RightMode::Video => window.focus(&self.video.read(cx).focus_handle(cx)),
             RightMode::Transfer => {}
+            RightMode::Preview => self.sync_preview(cx),
         }
+        cx.notify();
+    }
+
+    /// 右侧栏在「预览」时，显示「文件」页选中的文件
+    fn sync_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.show_right || self.right_mode != RightMode::Preview {
+            return;
+        }
+        let (Some(host), Some(s)) = (self.current.clone(), self.session()) else { return };
+        let Some(f) = s.sel_file.as_ref().and_then(|n| s.files.iter().find(|f| &f.name == n)) else { return };
+        let t = preview::Target { host, path: remote::join(&s.cwd, &f.name), size: f.size, mtime: f.mtime, is_dir: f.is_dir };
+        self.preview.update(cx, |p, cx| p.open(t, cx));
+    }
+
+    /// 当前显示（过滤后）的文件在 `files` 里的下标
+    fn visible_files(&self, cx: &App) -> Vec<usize> {
+        let Some(s) = self.session() else { return vec![] };
+        let q = self.query(&self.search.files, cx);
+        s.files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| self.show_hidden || !f.name.starts_with('.'))
+            .filter(|(_, f)| matches(&q, &[&f.name]))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn select_file(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        if let Some(s) = self.session_mut() {
+            s.sel_file = name;
+        }
+        self.sync_preview(cx);
+        cx.notify();
+    }
+
+    /// 上下键在文件列表里移动选择
+    fn move_file_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let vis = self.visible_files(cx);
+        let Some(s) = self.session() else { return };
+        if vis.is_empty() {
+            return;
+        }
+        let cur = s.sel_file.as_ref().and_then(|n| vis.iter().position(|&i| &s.files[i].name == n));
+        let next = match cur {
+            None if delta > 0 => 0,
+            None => vis.len() - 1,
+            Some(c) => (c as isize + delta).clamp(0, vis.len() as isize - 1) as usize,
+        };
+        let name = s.files[vis[next]].name.clone();
+        self.files_scroll.scroll_to_item(next, ScrollStrategy::Center);
+        self.select_file(Some(name), cx);
+    }
+
+    /// 打开文件：文件夹进入，音视频播放，其他文件预览
+    fn open_file(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.session() else { return };
+        let Some(f) = s.files.iter().find(|f| f.name == name) else { return };
+        let path = remote::join(&s.cwd, &name);
+        if f.is_dir {
+            self.load_dir(path, cx);
+        } else if media::mime_for(&name).is_some() || media::is_unsupported_video(&name) {
+            let size = f.size;
+            self.play_remote(path, size, window, cx);
+        } else {
+            self.select_file(Some(name), cx);
+            self.show_preview(window, cx);
+        }
+    }
+
+    /// 打开预览但不抢走文件列表的焦点
+    fn show_preview(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.right_mode = RightMode::Preview;
+        self.show_right = true;
+        self.sync_preview(cx);
         cx.notify();
     }
 
@@ -1596,10 +1707,12 @@ impl SshDesk {
         let sel = s.sel_pid;
         let has_sel = sel.is_some();
         let q = self.query(&self.search.procs, cx);
-        let rows: Vec<&Proc> = s
+        let rows: Vec<usize> = s
             .procs
             .iter()
-            .filter(|p| matches(&q, &[&p.name, &p.args, &p.user, &p.pid.to_string()]))
+            .enumerate()
+            .filter(|(_, p)| matches(&q, &[&p.name, &p.args, &p.user, &p.pid.to_string()]))
+            .map(|(i, _)| i)
             .collect();
         let summary = if q.is_empty() {
             format!("共 {} 个进程 · 每 2 秒刷新", s.procs.len())
@@ -1644,39 +1757,53 @@ impl SshDesk {
                     .child(header("h-cmd", "命令", None, None)),
             )
             .child(
-                div().id("proc-list").flex_1().overflow_y_scroll().px_6().pb_4()
+                div().flex_1().min_h(px(0.)).flex().flex_col().px_6().pb_4()
                     .when(rows.is_empty() && !q.is_empty(), |d| d.child(div().p_3().text_xs().text_color(theme::faint()).child("没有匹配的进程（只在 CPU 占用前 400 的进程中搜索）")))
-                    .children(rows.into_iter().map(|p| {
-                        let pid = p.pid;
-                        let active = sel == Some(pid);
-                        div()
-                            .id(("proc", pid as usize))
-                            .px_3()
-                            .py(px(5.))
-                            .flex()
-                            .gap_3()
-                            .text_xs()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_color(theme::text())
-                            .when(active, |d| d.bg(theme::selected()))
-                            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
-                            .child(cell(64.).font_family("Menlo").text_color(theme::muted()).child(pid.to_string()))
-                            .child(cell(150.).child(p.name.clone()))
-                            .child(cell(90.).text_color(theme::muted()).child(p.user.clone()))
-                            .child(cell(60.).font_family("Menlo").text_color(if p.cpu > 50.0 { theme::warn() } else { theme::text() }).child(format!("{:.1}", p.cpu)))
-                            .child(cell(60.).font_family("Menlo").child(format!("{:.1}", p.mem)))
-                            .child(cell(70.).font_family("Menlo").text_color(theme::muted()).child(fmt_bytes(p.rss as f64)))
-                            .child(cell(90.).font_family("Menlo").text_color(theme::muted()).child(p.etime.clone()))
-                            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family("Menlo").text_color(theme::faint()).child(p.args.clone()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = this.session_mut() {
-                                    s.sel_pid = if s.sel_pid == Some(pid) { None } else { Some(pid) };
-                                }
-                                cx.notify();
+                    .when(!rows.is_empty(), |d| {
+                        d.child(
+                            uniform_list("proc-list", rows.len(), cx.processor(move |this, range: Range<usize>, _, cx| {
+                                let Some(s) = this.session() else { return vec![] };
+                                let sel = s.sel_pid;
+                                let items: Vec<Proc> = range.filter_map(|i| rows.get(i).and_then(|&j| s.procs.get(j)).cloned()).collect();
+                                items.into_iter().map(|p| Self::proc_row(p, sel, cx)).collect()
                             }))
-                    })),
+                            .track_scroll(self.procs_scroll.clone())
+                            .flex_1(),
+                        )
+                    }),
             )
+    }
+
+    fn proc_row(p: Proc, sel: Option<u32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let pid = p.pid;
+        let active = sel == Some(pid);
+        div()
+            .id(("proc", pid as usize))
+            .h(px(26.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_xs()
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(theme::text())
+            .when(active, |d| d.bg(theme::selected()))
+            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+            .child(cell(64.).font_family("Menlo").text_color(theme::muted()).child(pid.to_string()))
+            .child(cell(150.).child(p.name))
+            .child(cell(90.).text_color(theme::muted()).child(p.user))
+            .child(cell(60.).font_family("Menlo").text_color(if p.cpu > 50.0 { theme::warn() } else { theme::text() }).child(format!("{:.1}", p.cpu)))
+            .child(cell(60.).font_family("Menlo").child(format!("{:.1}", p.mem)))
+            .child(cell(70.).font_family("Menlo").text_color(theme::muted()).child(fmt_bytes(p.rss as f64)))
+            .child(cell(90.).font_family("Menlo").text_color(theme::muted()).child(p.etime))
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family("Menlo").text_color(theme::faint()).child(p.args))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(s) = this.session_mut() {
+                    s.sel_pid = if s.sel_pid == Some(pid) { None } else { Some(pid) };
+                }
+                cx.notify();
+            }))
     }
 
     fn render_services(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1691,14 +1818,16 @@ impl SshDesk {
         let q = self.query(&self.search.services, cx);
         let sel = s.sel_unit.clone();
         let selected = sel.as_ref().and_then(|u| list.iter().find(|x| &x.unit == u)).cloned();
-        let rows: Vec<&Service> = list
+        let rows: Vec<usize> = list
             .iter()
-            .filter(|x| match filter {
+            .enumerate()
+            .filter(|(_, x)| match filter {
                 SvcFilter::All => true,
                 SvcFilter::Running => x.active == "active",
                 SvcFilter::Failed => x.active == "failed",
             })
-            .filter(|x| matches(&q, &[&x.unit, &x.desc]))
+            .filter(|(_, x)| matches(&q, &[&x.unit, &x.desc]))
+            .map(|(i, _)| i)
             .collect();
         let count = rows.len();
         let chip = |id: &'static str, text: &'static str, f: SvcFilter| {
@@ -1728,37 +1857,21 @@ impl SshDesk {
                     .child(button("svc-refresh", "刷新", true).on_click(cx.listener(|this, _, _, cx| this.load_services(cx)))),
             )
             .child(
-                div().id("svc-list").flex_1().overflow_y_scroll().px_6().pb_2()
-                    .children(rows.into_iter().enumerate().map(|(i, x)| {
-                        let unit = x.unit.clone();
-                        let active = sel.as_deref() == Some(x.unit.as_str());
-                        let color = match x.active.as_str() { "active" => theme::ok(), "failed" => theme::bad(), _ => theme::faint() };
-                        div()
-                            .id(("svc", i))
-                            .px_3()
-                            .py(px(5.))
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .text_xs()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(active, |d| d.bg(theme::selected()))
-                            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
-                            .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(color))
-                            .child(cell(240.).font_family("Menlo").text_color(theme::text()).child(x.unit.clone()))
-                            .child(cell(120.).text_color(theme::muted()).child(format!("{} · {}", x.active, x.sub)))
-                            .child(cell(70.).text_color(theme::faint()).child(x.enabled.clone()))
-                            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme::faint()).child(x.desc.clone()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = this.session_mut() {
-                                    s.sel_unit = Some(unit.clone());
-                                    s.svc_logs = None;
-                                }
-                                this.load_logs(unit.clone(), cx);
-                                cx.notify();
+                div().flex_1().min_h(px(0.)).flex().flex_col().px_6().pb_2()
+                    .when(rows.is_empty(), |d| d.child(div().p_3().text_xs().text_color(theme::faint()).child("没有匹配的服务")))
+                    .when(!rows.is_empty(), |d| {
+                        d.child(
+                            uniform_list("svc-list", rows.len(), cx.processor(move |this, range: Range<usize>, _, cx| {
+                                let Some(list) = this.session().and_then(|s| s.services.as_ref()) else { return vec![] };
+                                let sel = this.session().and_then(|s| s.sel_unit.clone());
+                                let items: Vec<(usize, Service)> =
+                                    range.filter_map(|i| rows.get(i).and_then(|&j| list.get(j)).map(|x| (i, x.clone()))).collect();
+                                items.into_iter().map(|(i, x)| Self::svc_row(i, x, sel.as_deref(), cx)).collect()
                             }))
-                    })),
+                            .track_scroll(self.svc_scroll.clone())
+                            .flex_1(),
+                        )
+                    }),
             )
             .when_some(selected, |d, svc| {
                 let running = svc.active == "active";
@@ -1789,6 +1902,37 @@ impl SshDesk {
                 )
             })
             .into_any_element()
+    }
+
+    fn svc_row(i: usize, x: Service, sel: Option<&str>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let unit = x.unit.clone();
+        let active = sel == Some(x.unit.as_str());
+        let color = match x.active.as_str() { "active" => theme::ok(), "failed" => theme::bad(), _ => theme::faint() };
+        div()
+            .id(("svc", i))
+            .h(px(26.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_xs()
+            .rounded_md()
+            .cursor_pointer()
+            .when(active, |d| d.bg(theme::selected()))
+            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+            .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(color))
+            .child(cell(240.).font_family("Menlo").text_color(theme::text()).child(x.unit))
+            .child(cell(120.).text_color(theme::muted()).child(format!("{} · {}", x.active, x.sub)))
+            .child(cell(70.).text_color(theme::faint()).child(x.enabled))
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme::faint()).child(x.desc))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(s) = this.session_mut() {
+                    s.sel_unit = Some(unit.clone());
+                    s.svc_logs = None;
+                }
+                this.load_logs(unit.clone(), cx);
+                cx.notify();
+            }))
     }
 
     fn render_docker(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1983,14 +2127,8 @@ impl SshDesk {
         let sel_entry = sel.as_ref().and_then(|n| s.files.iter().find(|f| &f.name == n)).cloned();
         let has_sel = sel_entry.is_some();
         let sel_is_file = sel_entry.as_ref().is_some_and(|f| !f.is_dir);
-        let q = self.query(&self.search.files, cx);
         let show_hidden = self.show_hidden;
-        let rows: Vec<&FileEntry> = s
-            .files
-            .iter()
-            .filter(|f| show_hidden || !f.name.starts_with('.'))
-            .filter(|f| matches(&q, &[&f.name]))
-            .collect();
+        let rows = self.visible_files(cx);
         let hidden_count = s.files.iter().filter(|f| f.name.starts_with('.')).count();
         let summary = if rows.len() == s.files.len() {
             format!("{} 项", s.files.len())
@@ -2060,7 +2198,9 @@ impl SshDesk {
                     .child(cell(120.).child("修改时间")),
             )
             .child(
-                div().id("file-list").flex_1().overflow_y_scroll().px_6().pb_2()
+                div().id("file-list").flex_1().min_h(px(0.)).flex().flex_col().px_6().pb_2()
+                    .track_focus(&self.files_focus)
+                    .key_context("FileList")
                     // 从 Finder 拖进来：放到空白处上传到当前目录
                     .drag_over::<ExternalPaths>(|st, _, _, _| st.bg(theme::accent().opacity(0.08)))
                     .on_drop(cx.listener({
@@ -2069,67 +2209,26 @@ impl SshDesk {
                     }))
                     .when(rows.is_empty(), |d| d.child(div().p_3().text_xs().text_color(theme::faint()).child(
                         if !s.files_loaded { "正在读取…" } else if s.files.is_empty() { "空目录" } else { "没有匹配的文件" })))
-                    .children(rows.into_iter().enumerate().map(|(i, f)| {
-                        let name = f.name.clone();
-                        let is_dir = f.is_dir;
-                        let size = f.size;
-                        let active = sel.as_deref() == Some(f.name.as_str());
-                        let dir = cwd.clone();
-                        let drop_dir = remote::join(&cwd, &f.name);
-                        div()
-                            .id(("file", i))
-                            // 拖到文件夹上：上传进该文件夹
-                            .when(is_dir, |d| {
-                                d.drag_over::<ExternalPaths>(|st, _, _, _| st.bg(theme::accent().opacity(0.25)))
-                                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                                        this.enqueue_upload(paths.paths().to_vec(), drop_dir.clone(), window, cx)
-                                    }))
-                            })
-                            .px_3()
-                            .py(px(5.))
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .text_xs()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(active, |d| d.bg(theme::selected()))
-                            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
-                            .child(
-                                div().flex_1().min_w(px(0.)).flex().items_center().gap_2()
-                                    .child(div().w(px(14.)).text_color(if is_dir { theme::accent() } else { theme::faint() })
-                                        .child(if is_dir { "▸" } else if f.kind == 'l' { "↪" } else { "·" }))
-                                    .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis()
-                                        .text_color(if is_dir { theme::text() } else { theme::muted() })
-                                        .child(if is_dir { format!("{}/", f.name) } else { f.name.clone() })),
-                            )
-                            .child(cell(80.).font_family("Menlo").text_color(theme::faint()).child(if is_dir { String::new() } else { fmt_bytes(f.size as f64) }))
-                            .child(cell(90.).font_family("Menlo").text_color(theme::faint()).child(f.mode.clone()))
-                            .child(cell(120.).text_color(theme::faint()).child(fmt_time(f.mtime)))
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                                if ev.click_count() >= 2 {
-                                    if is_dir {
-                                        this.load_dir(remote::join(&dir, &name), cx);
-                                    } else if media::mime_for(&name).is_some() || media::is_unsupported_video(&name) {
-                                        this.play_remote(remote::join(&dir, &name), size, window, cx);
-                                    } else {
-                                        let p = remote::join(&dir, &name);
-                                        this.send_to_terminal(format!("${{EDITOR:-vi}} {}", remote::sh_quote(&p)), window, cx);
-                                    }
-                                    return;
-                                }
-                                if let Some(s) = this.session_mut() {
-                                    s.sel_file = Some(name.clone());
-                                }
-                                cx.notify();
+                    .when(!rows.is_empty(), |d| {
+                        // 虚拟列表：只渲染看得见的行，上万个文件也不卡
+                        d.child(
+                            uniform_list("file-rows", rows.len(), cx.processor(move |this, range: Range<usize>, _, cx| {
+                                let Some(s) = this.session() else { return vec![] };
+                                let items: Vec<(usize, FileEntry)> =
+                                    range.filter_map(|i| rows.get(i).and_then(|&j| s.files.get(j)).map(|f| (i, f.clone()))).collect();
+                                let (cwd, sel) = (s.cwd.clone(), s.sel_file.clone());
+                                items.into_iter().map(|(i, f)| Self::file_row(i, f, &cwd, sel.as_deref(), &this.files_focus, cx)).collect()
                             }))
-                    })),
+                            .track_scroll(self.files_scroll.clone())
+                            .flex_1(),
+                        )
+                    }),
             )
             .child(
                 div().px_6().py_2().flex().items_center().gap_2().border_t_1().border_color(theme::border())
                     .child(div().flex_1().min_w(px(0.)).text_xs().text_color(theme::faint()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(match &sel_entry {
                         Some(f) => format!("已选择：{}", f.name),
-                        None => "双击文件夹进入，双击视频 / 音频播放，双击其他文件在终端中用编辑器打开；可从 Finder 拖入文件上传".into(),
+                        None => "双击文件夹进入，双击视频 / 音频播放，双击其他文件预览；↑↓ 选择 · 回车打开 · 空格预览 · ⌫ 上一级；可从 Finder 拖入文件上传".into(),
                     }))
                     .child(button("f-cd", "在终端中打开", true).on_click(cx.listener(|this, _, window, cx| {
                         let target = match this.selected_path() {
@@ -2140,6 +2239,7 @@ impl SshDesk {
                             this.send_to_terminal(format!("cd {}", remote::sh_quote(&p)), window, cx);
                         }
                     })))
+                    .child(button("f-preview", "预览", sel_is_file).when(sel_is_file, |b| b.on_click(cx.listener(|this, _, window, cx| this.show_preview(window, cx)))))
                     .child(button("f-edit", "编辑", sel_is_file).when(sel_is_file, |b| b.on_click(cx.listener(|this, _, window, cx| {
                         if let Some((p, _)) = this.selected_path() {
                             this.send_to_terminal(format!("${{EDITOR:-vi}} {}", remote::sh_quote(&p)), window, cx);
@@ -2160,6 +2260,52 @@ impl SshDesk {
                     .child(button("f-dl", "下载", has_sel).when(has_sel, |b| b.on_click(cx.listener(|this, _, w, cx| this.download_selected(w, cx)))))
                     .child(button("f-del", "删除", has_sel).when(has_sel, |b| b.text_color(theme::bad()).on_click(cx.listener(|this, _, w, cx| this.delete_selected(w, cx))))),
             )
+    }
+
+    fn file_row(i: usize, f: FileEntry, cwd: &str, sel: Option<&str>, focus: &FocusHandle, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let name = f.name.clone();
+        let is_dir = f.is_dir;
+        let active = sel == Some(f.name.as_str());
+        let drop_dir = remote::join(cwd, &f.name);
+        let focus = focus.clone();
+        div()
+            .id(("file", i))
+            // 拖到文件夹上：上传进该文件夹
+            .when(is_dir, |d| {
+                d.drag_over::<ExternalPaths>(|st, _, _, _| st.bg(theme::accent().opacity(0.25)))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                        this.enqueue_upload(paths.paths().to_vec(), drop_dir.clone(), window, cx)
+                    }))
+            })
+            .h(px(26.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_xs()
+            .rounded_md()
+            .cursor_pointer()
+            .when(active, |d| d.bg(theme::selected()))
+            .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+            .child(
+                div().flex_1().min_w(px(0.)).flex().items_center().gap_2()
+                    .child(div().w(px(14.)).text_color(if is_dir { theme::accent() } else { theme::faint() })
+                        .child(if is_dir { "▸" } else if f.kind == 'l' { "↪" } else { "·" }))
+                    .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_color(if is_dir { theme::text() } else { theme::muted() })
+                        .child(if is_dir { format!("{}/", f.name) } else { f.name.clone() })),
+            )
+            .child(cell(80.).font_family("Menlo").text_color(theme::faint()).child(if is_dir { String::new() } else { fmt_bytes(f.size as f64) }))
+            .child(cell(90.).font_family("Menlo").text_color(theme::faint()).child(f.mode.clone()))
+            .child(cell(120.).text_color(theme::faint()).child(fmt_time(f.mtime)))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                window.focus(&focus);
+                if ev.click_count() >= 2 {
+                    this.open_file(name.clone(), window, cx);
+                } else {
+                    this.select_file(Some(name.clone()), cx);
+                }
+            }))
     }
 
     fn render_ports(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2349,6 +2495,7 @@ impl SshDesk {
                             (RightMode::Disk, Some(h)) => h.clone(),
                             (RightMode::Video, _) => "空格 播放/暂停 · ← → 快退/快进 · M 静音".into(),
                             (RightMode::Transfer, _) => "上传 / 下载".into(),
+                            (RightMode::Preview, _) => "↑↓ 切换文件 · 空格 预览".into(),
                             _ => String::new(),
                         })))
                     .when(mode == RightMode::Terminal, |d| d.child(
@@ -2417,6 +2564,7 @@ impl SshDesk {
             .child(match (mode, s) {
                 (RightMode::Video, _) => div().flex_1().min_h(px(0.)).child(self.video.clone()),
                 (RightMode::Transfer, _) => div().flex_1().min_h(px(0.)).child(self.transfers.clone()),
+                (RightMode::Preview, _) => div().flex_1().min_h(px(0.)).child(self.preview.clone()),
                 (RightMode::Disk, Some(s)) => div().flex_1().min_h(px(0.)).child(self.render_disk(s, cx)),
                 (RightMode::Terminal, Some(s)) => div().flex_1().min_h(px(0.)).child(s.terminal().clone()),
                 (_, None) => div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint())
@@ -2426,6 +2574,7 @@ impl SshDesk {
 
     fn render_mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let playing = self.video.read(cx).is_open();
+        let following = self.preview.read(cx).is_following();
         let active_transfers = self.transfers.read(cx).active();
         div().mb(px(5.)).flex_shrink_0().flex().p(px(2.)).gap(px(2.)).rounded_md().bg(theme::sidebar()).border_1().border_color(theme::border())
             .children(RightMode::ALL.into_iter().map(|m| {
@@ -2444,6 +2593,7 @@ impl SshDesk {
                     .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.text_color(theme::text())))
                     .child(m.label())
                     // 后台有媒体在播放时给「播放」加个小圆点
+                    .when(m == RightMode::Preview && following && !active, |d| d.child(div().size(px(5.)).rounded_full().bg(theme::ok())))
                     .when(m == RightMode::Video && playing && !active, |d| d.child(div().size(px(5.)).rounded_full().bg(theme::accent())))
                     .when(m == RightMode::Transfer && active_transfers > 0, |d| {
                         d.child(div().px_1().rounded_full().bg(theme::accent()).text_color(theme::bg()).text_size(px(9.)).child(active_transfers.to_string()))
@@ -2660,6 +2810,29 @@ impl Render for SshDesk {
             .on_action(cx.listener(|this, _: &ShowDisk, window, cx| this.set_right_mode(RightMode::Disk, window, cx)))
             .on_action(cx.listener(|this, _: &ShowVideo, window, cx| this.set_right_mode(RightMode::Video, window, cx)))
             .on_action(cx.listener(|this, _: &ShowTransfers, window, cx| this.set_right_mode(RightMode::Transfer, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowPreview, window, cx| this.set_right_mode(RightMode::Preview, window, cx)))
+            .on_action(cx.listener(|this, _: &FileUp, _, cx| this.move_file_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &FileDown, _, cx| this.move_file_selection(1, cx)))
+            .on_action(cx.listener(|this, _: &FileOpen, window, cx| {
+                if let Some(n) = this.session().and_then(|s| s.sel_file.clone()) {
+                    this.open_file(n, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FileParent, _, cx| {
+                if let Some(c) = this.session().map(|s| s.cwd.clone()).filter(|c| c != "/") {
+                    // 回到上一级后选中刚才所在的文件夹
+                    let name = c.trim_end_matches('/').rsplit('/').next().map(|s| s.to_string());
+                    this.load_dir_select(remote::parent(&c), name, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FilePreview, window, cx| {
+                if this.show_right && this.right_mode == RightMode::Preview {
+                    this.set_right_mode(RightMode::Terminal, window, cx);
+                    window.focus(&this.files_focus);
+                } else {
+                    this.show_preview(window, cx);
+                }
+            }))
             // 拖动终端栏宽度
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 if this.resizing {
@@ -2750,6 +2923,9 @@ fn main() {
     if args.len() == 4 && args[1] == "--selftest-forward" {
         return forward::selftest(&args[2], args[3].parse().unwrap_or(80));
     }
+    if args.len() == 4 && args[1] == "--selftest-preview" {
+        return preview::selftest(&args[2], &args[3]);
+    }
     if args.len() == 3 && args[1] == "--selftest-transfer" {
         return transfer::selftest(&args[2]);
     }
@@ -2773,6 +2949,14 @@ fn main() {
             KeyBinding::new("cmd-alt-2", ShowDisk, None),
             KeyBinding::new("cmd-alt-3", ShowVideo, None),
             KeyBinding::new("cmd-alt-4", ShowTransfers, None),
+            KeyBinding::new("cmd-alt-5", ShowPreview, None),
+            KeyBinding::new("up", FileUp, Some("FileList")),
+            KeyBinding::new("down", FileDown, Some("FileList")),
+            KeyBinding::new("enter", FileOpen, Some("FileList")),
+            KeyBinding::new("cmd-down", FileOpen, Some("FileList")),
+            KeyBinding::new("backspace", FileParent, Some("FileList")),
+            KeyBinding::new("cmd-up", FileParent, Some("FileList")),
+            KeyBinding::new("space", FilePreview, Some("FileList")),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-b", ToggleLeft, None),
             KeyBinding::new("cmd-j", ToggleRight, None),
@@ -2804,6 +2988,7 @@ fn main() {
                     MenuItem::action("右侧栏：磁盘", ShowDisk),
                     MenuItem::action("右侧栏：播放器", ShowVideo),
                     MenuItem::action("右侧栏：传输", ShowTransfers),
+                    MenuItem::action("右侧栏：预览", ShowPreview),
                 ],
             },
         ]);
