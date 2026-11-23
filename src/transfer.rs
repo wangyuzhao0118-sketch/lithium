@@ -589,7 +589,7 @@ pub fn selftest(host: &str) {
     let base = std::env::temp_dir().join(format!("sshdesk-xfer-{pid}"));
     let src = base.join("上传 测试");
     std::fs::create_dir_all(src.join("子目录/深一层")).unwrap();
-    std::fs::write(src.join("说明.txt"), "你好，SSH Desk\n").unwrap();
+    std::fs::write(src.join("说明.txt"), "你好，Lithium\n").unwrap();
     std::fs::write(src.join("空文件"), "").unwrap();
     let big: Vec<u8> = (0..30_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
     std::fs::write(src.join("子目录/深一层/big.bin"), &big).unwrap();

@@ -2,55 +2,62 @@
 //!
 //! 支持：鼠标选择与复制（单击/双击选词/三击选行，⌘A 全选）、鼠标上报（vim / htop 的鼠标模式）、
 //! 光标形状与闪烁、字号缩放、⌘+点击打开链接、滚动条与「回到底部」、中文输入法。
-use std::cell::{Cell as StdCell, RefCell};
+//!
+//! 线程：读 pty 的线程只管读，解析线程把数据喂给终端状态（`FairMutex` 保护），
+//! 界面线程每帧最多刷新一次，大量输出（cat 大文件、编译日志）不会卡住界面。
+use std::cell::Cell as StdCell;
 use std::io::{Read, Write};
-use std::ops::Range;
+use std::ops::{DerefMut, Range};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::{Flags, Hyperlink};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke, Modifiers,
+    FocusHandle, Focusable, Hsla, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent,
-    Task, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, font, point, prelude::*, px, rgb,
+    Task, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, rgb,
     size,
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::theme;
+use crate::termfont::{self, font_size, line_height};
+use crate::{boxdraw, theme};
 
-/// 所有终端共用的字号（⌘+ / ⌘- / ⌘0 调整）
-static FONT_SIZE_BITS: AtomicU32 = AtomicU32::new(0x4150_0000); // 13.0
-const DEFAULT_FONT_SIZE: f32 = 13.0;
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
-fn font_size() -> f32 {
-    f32::from_bits(FONT_SIZE_BITS.load(Ordering::Relaxed))
-}
-fn set_font_size(v: f32) {
-    FONT_SIZE_BITS.store(v.clamp(9.0, 28.0).to_bits(), Ordering::Relaxed);
-}
-fn line_height() -> f32 {
-    (font_size() * 1.32).round()
-}
-
+/// 终端产生的事件（标题、剪贴板、需要回写给程序的应答），由界面线程取走处理
 #[derive(Clone)]
-struct Listener(Rc<RefCell<Vec<TermEvent>>>);
+struct Listener(Arc<Mutex<Vec<TermEvent>>>);
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
-        self.0.borrow_mut().push(event);
+        if let Ok(mut v) = self.0.lock() {
+            v.push(event);
+        }
     }
 }
+
+type SharedTerm = Arc<FairMutex<Term<Listener>>>;
+
+/// 解析线程通知界面线程
+enum Wake {
+    Dirty,
+    Exited,
+}
+
+/// 一次加锁最多解析这么多字节，之后放开锁让界面有机会绘制
+const MAX_BATCH: usize = 1 << 20;
 
 #[derive(Clone, Copy)]
 struct TermSize {
@@ -74,13 +81,34 @@ struct Layout {
 pub enum TerminalEvent {
     TitleChanged,
     Exited,
+    /// ⌘+点击了指向服务器上文件的链接（`ls --hyperlink`、`systemctl status` 输出的 file:// 链接）
+    OpenPath(String),
+}
+
+/// ⌘ 悬停时的链接
+#[derive(Clone, PartialEq)]
+enum Hover {
+    /// OSC 8 超链接：程序直接告诉终端这段文字链接到哪，同一个链接的所有格子一起高亮
+    Osc8(Hyperlink),
+    /// 从文字里识别出的网址：绝对行号、起止列（不含 end）
+    Url { line: i32, start: usize, end: usize, url: String },
+}
+
+impl Hover {
+    fn target(&self) -> &str {
+        match self {
+            Hover::Osc8(h) => h.uri(),
+            Hover::Url { url, .. } => url,
+        }
+    }
 }
 
 pub struct TerminalView {
     focus: FocusHandle,
-    term: Term<Listener>,
-    parser: Processor,
-    events: Rc<RefCell<Vec<TermEvent>>>,
+    term: SharedTerm,
+    events: Arc<Mutex<Vec<TermEvent>>>,
+    /// 解析线程已发出刷新通知、界面还没处理
+    dirty: Arc<AtomicBool>,
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
@@ -97,6 +125,7 @@ pub struct TerminalView {
     focused: bool,
     blink_on: bool,
     last_activity: Instant,
+    hover: Option<Hover>,
     _reader: Option<Task<()>>,
     _blink: Task<()>,
 }
@@ -105,7 +134,7 @@ impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
     pub fn new(program: &str, args: Vec<String>, cx: &mut Context<Self>) -> Self {
-        let events = Rc::new(RefCell::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
         let size = TermSize { cols: 80, rows: 24 };
         let blink = cx.spawn(async move |this, cx| {
             loop {
@@ -128,9 +157,9 @@ impl TerminalView {
         });
         let mut this = Self {
             focus: cx.focus_handle(),
-            term: Term::new(term_config(), &size, Listener(events.clone())),
-            parser: Processor::new(),
+            term: Arc::new(FairMutex::new(Term::new(term_config(), &size, Listener(events.clone())))),
             events,
+            dirty: Arc::new(AtomicBool::new(false)),
             writer: None,
             master: None,
             child: None,
@@ -147,6 +176,7 @@ impl TerminalView {
             focused: false,
             blink_on: true,
             last_activity: Instant::now(),
+            hover: None,
             _reader: None,
             _blink: blink,
         };
@@ -187,49 +217,30 @@ impl TerminalView {
             }
         };
         drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        let reader = pair.master.try_clone_reader().expect("pty reader");
         self.writer = pair.master.take_writer().ok();
         self.master = Some(pair.master);
         self.child = Some(child);
         self.exited = false;
 
-        let (tx, mut rx) = mpsc::unbounded::<Vec<u8>>();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 65536];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if tx.unbounded_send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        let (wake_tx, mut wake_rx) = mpsc::unbounded::<Wake>();
+        let dirty = Arc::new(AtomicBool::new(false));
+        self.dirty = dirty.clone();
+        spawn_io(reader, self.term.clone(), wake_tx, dirty);
         self._reader = Some(cx.spawn(async move |this, cx| {
-            while let Some(mut chunk) = rx.next().await {
-                // 合并已到达的数据，减少重绘次数
-                while let Ok(more) = rx.try_recv() {
-                    chunk.extend_from_slice(&more);
-                }
-                if this.update(cx, |t, cx| t.feed(&chunk, cx)).is_err() {
+            while let Some(msg) = wake_rx.next().await {
+                let exited = matches!(msg, Wake::Exited);
+                if this.update(cx, |t, cx| t.on_wake(exited, cx)).is_err() || exited {
                     return;
                 }
             }
-            this.update(cx, |t, cx| {
-                t.exited = true;
-                t.feed("\r\n\x1b[90m[连接已结束 · 按 Enter 重新连接]\x1b[0m\r\n".as_bytes(), cx);
-                cx.emit(TerminalEvent::Exited);
-            })
-            .ok();
         }));
     }
 
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         self.kill();
-        self.term = Term::new(term_config(), &self.size, Listener(self.events.clone()));
-        self.parser = Processor::new();
+        // 换一个新的终端状态，旧的解析线程即使还没退出也只会写进旧状态
+        self.term = Arc::new(FairMutex::new(Term::new(term_config(), &self.size, Listener(self.events.clone()))));
         self.title.clear();
         self.spawn(cx);
         cx.emit(TerminalEvent::TitleChanged);
@@ -245,9 +256,21 @@ impl TerminalView {
         self._reader = None;
     }
 
+    fn term(&self) -> impl DerefMut<Target = Term<Listener>> + '_ {
+        self.term.lock()
+    }
+
+    /// 本地提示文字（如启动失败）直接写进终端
     fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.parser.advance(&mut self.term, bytes);
-        let events: Vec<TermEvent> = self.events.borrow_mut().drain(..).collect();
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *self.term(), bytes);
+        self.on_wake(false, cx);
+    }
+
+    /// 解析线程有新内容：处理终端事件并请求重绘
+    fn on_wake(&mut self, exited: bool, cx: &mut Context<Self>) {
+        self.dirty.store(false, Ordering::Release);
+        let events: Vec<TermEvent> = self.events.lock().map(|mut v| v.drain(..).collect()).unwrap_or_default();
         for ev in events {
             match ev {
                 TermEvent::PtyWrite(s) => self.write(s.as_bytes()),
@@ -260,8 +283,18 @@ impl TerminalView {
                     cx.emit(TerminalEvent::TitleChanged);
                 }
                 TermEvent::ClipboardStore(_, s) => cx.write_to_clipboard(ClipboardItem::new_string(s)),
+                TermEvent::ColorRequest(index, format) => {
+                    // 程序查询前景 / 背景色（如 neovim 判断深浅色），按当前主题回答
+                    let set = self.term().colors()[index];
+                    let rgb = set.unwrap_or_else(|| hsla_to_rgb(color_for_index(index)));
+                    self.write(format(rgb).as_bytes());
+                }
                 _ => {}
             }
+        }
+        if exited {
+            self.exited = true;
+            cx.emit(TerminalEvent::Exited);
         }
         cx.notify();
     }
@@ -275,9 +308,9 @@ impl TerminalView {
 
     /// 用户输入：清除选区、回到底部、光标保持常亮，再写入
     fn input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.term.selection = None;
-        if self.term.grid().display_offset() != 0 {
-            self.term.scroll_display(Scroll::Bottom);
+        self.term.lock().selection = None;
+        if self.term.lock().grid().display_offset() != 0 {
+            self.term.lock().scroll_display(Scroll::Bottom);
         }
         self.last_activity = Instant::now();
         self.blink_on = true;
@@ -292,7 +325,7 @@ impl TerminalView {
 
     fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
+        if self.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
             // 去掉文本中可能存在的结束标记，防止粘贴内容逃逸
             let text = text.replace("\x1b[201~", "");
             self.input(format!("\x1b[200~{text}\x1b[201~").as_bytes(), cx);
@@ -302,7 +335,7 @@ impl TerminalView {
     }
 
     fn copy(&self, cx: &mut Context<Self>) -> bool {
-        match self.term.selection_to_string() {
+        match self.term.lock().selection_to_string() {
             Some(text) if !text.is_empty() => {
                 // 选整行时末尾会带换行，复制时去掉，避免粘贴后直接执行
                 let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
@@ -314,12 +347,12 @@ impl TerminalView {
     }
 
     fn select_all(&mut self, cx: &mut Context<Self>) {
-        let top = self.term.grid().topmost_line();
-        let bottom = self.term.grid().bottommost_line();
+        let top = self.term.lock().grid().topmost_line();
+        let bottom = self.term.lock().grid().bottommost_line();
         let last = Column(self.size.cols.saturating_sub(1));
         let mut sel = Selection::new(SelectionType::Lines, GridPoint::new(top, Column(0)), Side::Left);
         sel.update(GridPoint::new(bottom, last), Side::Right);
-        self.term.selection = Some(sel);
+        self.term.lock().selection = Some(sel);
         cx.notify();
     }
 
@@ -330,7 +363,7 @@ impl TerminalView {
             return;
         }
         self.size = TermSize { cols, rows };
-        self.term.resize(self.size);
+        self.term.lock().resize(self.size);
         if let Some(m) = self.master.as_ref() {
             let _ = m.resize(PtySize { rows: rows as u16, cols: cols as u16, pixel_width: 0, pixel_height: 0 });
         }
@@ -338,10 +371,11 @@ impl TerminalView {
 
     fn zoom(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
         match delta {
-            Some(d) => set_font_size(font_size() + d),
-            None => set_font_size(DEFAULT_FONT_SIZE),
+            Some(d) => termfont::set_font_size(font_size() + d),
+            None => termfont::set_font_size(termfont::DEFAULT_SIZE),
         }
-        cx.notify();
+        // 字号是所有终端共用的，其他窗口里的终端也要重新排版
+        cx.refresh_windows();
     }
 
     // ---------------------------------------------------------------- 键盘
@@ -366,7 +400,7 @@ impl TerminalView {
                 }
                 "k" => {
                     // 清屏并清空回滚历史
-                    self.term.grid_mut().clear_history();
+                    self.term.lock().grid_mut().clear_history();
                     self.input(b"\x0c", cx);
                     true
                 }
@@ -382,13 +416,13 @@ impl TerminalView {
                     self.zoom(None, cx);
                     true
                 }
-                "up" if !self.term.mode().contains(TermMode::ALT_SCREEN) => {
-                    self.term.scroll_display(Scroll::PageUp);
+                "up" if !self.term.lock().mode().contains(TermMode::ALT_SCREEN) => {
+                    self.term.lock().scroll_display(Scroll::PageUp);
                     cx.notify();
                     true
                 }
-                "down" if !self.term.mode().contains(TermMode::ALT_SCREEN) => {
-                    self.term.scroll_display(Scroll::PageDown);
+                "down" if !self.term.lock().mode().contains(TermMode::ALT_SCREEN) => {
+                    self.term.lock().scroll_display(Scroll::PageDown);
                     cx.notify();
                     true
                 }
@@ -405,7 +439,7 @@ impl TerminalView {
             return;
         }
         // Shift+PageUp/PageDown 浏览回滚历史
-        if ks.modifiers.shift && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+        if ks.modifiers.shift && !self.term.lock().mode().contains(TermMode::ALT_SCREEN) {
             let scroll = match ks.key.as_str() {
                 "pageup" => Some(Scroll::PageUp),
                 "pagedown" => Some(Scroll::PageDown),
@@ -414,13 +448,13 @@ impl TerminalView {
                 _ => None,
             };
             if let Some(s) = scroll {
-                self.term.scroll_display(s);
+                self.term.lock().scroll_display(s);
                 cx.notify();
                 cx.stop_propagation();
                 return;
             }
         }
-        let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
+        let app_cursor = self.term.lock().mode().contains(TermMode::APP_CURSOR);
         if let Some(bytes) = key_to_bytes(ks, app_cursor) {
             self.input(&bytes, cx);
             cx.stop_propagation();
@@ -439,13 +473,13 @@ impl TerminalView {
         let col = (x.max(0.0).floor() as usize).min(self.size.cols - 1);
         let row = (y.max(0.0).floor() as usize).min(self.size.rows - 1);
         let side = if x - x.floor() < 0.5 { Side::Left } else { Side::Right };
-        let offset = self.term.grid().display_offset() as i32;
+        let offset = self.term.lock().grid().display_offset() as i32;
         (GridPoint::new(Line(row as i32 - offset), Column(col)), side, row, col)
     }
 
     fn mouse_mode(&self, mods: &Modifiers) -> bool {
         // 按住 Shift 时总是本地选择
-        self.term.mode().intersects(TermMode::MOUSE_MODE) && !mods.shift
+        self.term.lock().mode().intersects(TermMode::MOUSE_MODE) && !mods.shift
     }
 
     fn report_mouse(&mut self, button: u8, pressed: bool, row: usize, col: usize, mods: &Modifiers) {
@@ -453,7 +487,7 @@ impl TerminalView {
         if mods.shift { b += 4; }
         if mods.alt { b += 8; }
         if mods.control { b += 16; }
-        let seq = if self.term.mode().contains(TermMode::SGR_MOUSE) {
+        let seq = if self.term.lock().mode().contains(TermMode::SGR_MOUSE) {
             format!("\x1b[<{};{};{}{}", b, col + 1, row + 1, if pressed { 'M' } else { 'm' }).into_bytes()
         } else {
             let b = if pressed { b } else { 3 + (b & !3) };
@@ -469,8 +503,8 @@ impl TerminalView {
         window.focus(&self.focus);
         let (p, side, row, col) = self.grid_point(ev.position);
         if ev.modifiers.platform && ev.button == MouseButton::Left {
-            if let Some(url) = self.url_at(p) {
-                cx.open_url(&url);
+            if let Some(link) = self.link_at(p) {
+                self.open_link(&link, cx);
             }
             return;
         }
@@ -491,7 +525,7 @@ impl TerminalView {
         }
         if ev.modifiers.shift {
             // Shift+点击扩展已有选区
-            if let Some(sel) = self.term.selection.as_mut() {
+            if let Some(sel) = self.term.lock().selection.as_mut() {
                 sel.update(p, side);
                 self.selecting = true;
                 cx.notify();
@@ -503,15 +537,16 @@ impl TerminalView {
             n if n >= 3 => SelectionType::Lines,
             _ => SelectionType::Simple,
         };
-        self.term.selection = Some(Selection::new(ty, p, side));
+        self.term.lock().selection = Some(Selection::new(ty, p, side));
         self.selecting = true;
         cx.notify();
     }
 
     /// 窗口级鼠标移动（拖出终端范围也能继续选择）
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        self.update_hover(ev.position, ev.modifiers.platform && ev.pressed_button.is_none(), cx);
         if let Some(b) = self.reporting_button {
-            if ev.pressed_button.is_some() && self.term.mode().intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+            if ev.pressed_button.is_some() && self.term.lock().mode().intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
                 let (_, _, row, col) = self.grid_point(ev.position);
                 if self.last_report_cell != Some((row, col)) {
                     self.last_report_cell = Some((row, col));
@@ -527,13 +562,13 @@ impl TerminalView {
         if let Some(l) = self.layout.get() {
             let bottom = l.origin.y + l.line_h * self.size.rows as f32;
             if ev.position.y < l.origin.y {
-                self.term.scroll_display(Scroll::Delta(1));
+                self.term.lock().scroll_display(Scroll::Delta(1));
             } else if ev.position.y > bottom {
-                self.term.scroll_display(Scroll::Delta(-1));
+                self.term.lock().scroll_display(Scroll::Delta(-1));
             }
         }
         let (p, side, _, _) = self.grid_point(ev.position);
-        if let Some(sel) = self.term.selection.as_mut() {
+        if let Some(sel) = self.term.lock().selection.as_mut() {
             sel.update(p, side);
             cx.notify();
         }
@@ -547,8 +582,8 @@ impl TerminalView {
         }
         if self.selecting {
             self.selecting = false;
-            if self.term.selection.as_ref().is_some_and(|s| s.is_empty()) {
-                self.term.selection = None;
+            if self.term.lock().selection.as_ref().is_some_and(|s| s.is_empty()) {
+                self.term.lock().selection = None;
             }
             cx.notify();
         }
@@ -566,7 +601,7 @@ impl TerminalView {
             return;
         }
         self.scroll_acc -= whole as f32;
-        let mode = *self.term.mode();
+        let mode = *self.term.lock().mode();
         if self.mouse_mode(&ev.modifiers) {
             let (_, _, row, col) = self.grid_point(ev.position);
             let b = if whole > 0 { 64 } else { 65 };
@@ -586,25 +621,91 @@ impl TerminalView {
                 self.write(key);
             }
         } else {
-            self.term.scroll_display(Scroll::Delta(whole));
+            self.term.lock().scroll_display(Scroll::Delta(whole));
             cx.notify();
         }
     }
 
-    /// 找出某个网格位置上的 URL
-    fn url_at(&self, p: GridPoint) -> Option<String> {
-        let grid = self.term.grid();
+    /// 某个网格位置上的链接：先看 OSC 8 超链接，再从文字里找网址
+    fn link_at(&self, p: GridPoint) -> Option<Hover> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        if p.line < grid.topmost_line() || p.line > grid.bottommost_line() {
+            return None;
+        }
         let row = &grid[p.line];
+        if let Some(h) = row[p.column].hyperlink() {
+            return Some(Hover::Osc8(h));
+        }
         let mut chars: Vec<char> = Vec::with_capacity(self.size.cols);
         for c in 0..self.size.cols {
             let cell = &row[Column(c)];
             chars.push(if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { '\u{0}' } else { cell.c });
         }
-        find_url(&chars, p.column.0)
+        find_url(&chars, p.column.0).map(|(url, start, end)| Hover::Url { line: p.line.0, start, end, url })
+    }
+
+    /// 按住 ⌘ 时高亮鼠标下的链接
+    fn update_hover(&mut self, pos: Point<Pixels>, cmd: bool, cx: &mut Context<Self>) {
+        let inside = self.layout.get().is_some_and(|l| {
+            let x = f32::from(pos.x - l.origin.x) / f32::from(l.cell_w);
+            let y = f32::from(pos.y - l.origin.y) / f32::from(l.line_h);
+            x >= 0.0 && y >= 0.0 && (x as usize) < self.size.cols && (y as usize) < self.size.rows
+        });
+        let hover = if cmd && inside { self.link_at(self.grid_point(pos).0) } else { None };
+        if hover != self.hover {
+            self.hover = hover;
+            cx.notify();
+        }
+    }
+
+    /// 调试用：模拟按住 ⌘ 悬停在屏幕第 row 行、第 col 列
+    pub fn debug_hover(&mut self, row: usize, col: usize, cx: &mut Context<Self>) {
+        let offset = self.term.lock().grid().display_offset() as i32;
+        self.hover = self.link_at(GridPoint::new(Line(row as i32 - offset), Column(col)));
+        cx.notify();
+    }
+
+    fn open_link(&mut self, link: &Hover, cx: &mut Context<Self>) {
+        let uri = link.target();
+        let scheme = uri.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
+        match scheme.as_str() {
+            "http" | "https" | "mailto" | "ftp" => cx.open_url(uri),
+            // file://主机名/路径：路径在服务器上，交给「文件」页打开
+            "file" => {
+                let rest = uri["file:".len()..].trim_start_matches("//");
+                let path = match rest.find('/') {
+                    Some(i) => percent_decode(&rest[i..]),
+                    None => return,
+                };
+                cx.emit(TerminalEvent::OpenPath(path));
+            }
+            // 其他协议可能触发本机程序，不打开
+            _ => {}
+        }
     }
 }
 
-fn find_url(chars: &[char], col: usize) -> Option<String> {
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 在一行文字里找 col 位置上的网址，返回网址和起止列（不含 end）
+fn find_url(chars: &[char], col: usize) -> Option<(String, usize, usize)> {
         let is_url_char = |c: char| !c.is_whitespace() && c != '\u{0}' && !"<>\"'`|".contains(c) && c.is_ascii();
         if !chars.get(col).is_some_and(|&c| is_url_char(c)) {
             return None;
@@ -617,26 +718,36 @@ fn find_url(chars: &[char], col: usize) -> Option<String> {
         while end + 1 < chars.len() && is_url_char(chars[end + 1]) {
             end += 1;
         }
+        // 网址只含 ASCII 字符，字节下标就是列号
         let token: String = chars[start..=end].iter().collect();
         let begin = token.find("https://").or_else(|| token.find("http://"))?;
         let url = token[begin..].trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '!', '?']);
-        (url.len() > "https://".len()).then(|| url.to_string())
+        let first = start + begin;
+        (url.len() > "https://".len() && col >= first && col < first + url.len())
+            .then(|| (url.to_string(), first, first + url.len()))
 }
 
 impl TerminalView {
     // ---------------------------------------------------------------- 绘制数据
 
     fn snapshot(&self) -> Snapshot {
-        let content = self.term.renderable_content();
+        let term = self.term.lock();
+        let content = term.renderable_content();
         let offset = content.display_offset as i32;
         let colors = content.colors;
         let selection = content.selection;
         let sel_bg = theme::accent().opacity(0.35);
         let mut segs: Vec<Segment> = Vec::new();
+        let mut glyphs: Vec<(usize, usize, char, Hsla)> = Vec::new();
         let mut bgs: Vec<(usize, usize, usize, Hsla)> = Vec::new();
+        let mut links: Vec<LinkRun> = Vec::new();
         let default_bg = theme::term_bg();
         let mut cursor_char: Option<(char, bool)> = None;
         let cursor_point = content.cursor.point;
+        let hover_osc8 = match &self.hover {
+            Some(Hover::Osc8(h)) => Some(h),
+            _ => None,
+        };
         for item in content.display_iter {
             let cell = item.cell;
             let row = (item.point.line.0 + offset) as usize;
@@ -654,6 +765,7 @@ impl TerminalView {
                 fg.a *= 0.65;
             }
             let wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let cells = if wide { 2 } else { 1 };
             if selection.is_some_and(|s| s.contains(item.point)) {
                 bg = sel_bg;
             }
@@ -661,32 +773,70 @@ impl TerminalView {
                 cursor_char = Some((cell.c, wide));
             }
             if bg != default_bg {
-                let w = if wide { 2 } else { 1 };
                 match bgs.last_mut() {
-                    Some(last) if last.0 == row && last.1 + last.2 == col && last.3 == bg => last.2 += w,
-                    _ => bgs.push((row, col, w, bg)),
+                    Some(last) if last.0 == row && last.1 + last.2 == col && last.3 == bg => last.2 += cells,
+                    _ => bgs.push((row, col, cells, bg)),
                 }
             }
-            let ch = if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c };
+            let hidden = cell.flags.contains(Flags::HIDDEN);
+            let ch = if hidden { ' ' } else { cell.c };
+            let underline = underline_kind(cell.flags);
+            if let Some(h) = cell.hyperlink() {
+                let hovered = hover_osc8 == Some(&h);
+                match links.last_mut() {
+                    Some(l) if l.row == row && l.col + l.len == col && l.link == h => l.len += cells,
+                    _ => links.push(LinkRun { row, col, len: cells, link: h, color: fg, hovered, styled: underline != Ul::None }),
+                }
+            }
             let style = Style {
                 fg,
                 bold,
                 italic: cell.flags.contains(Flags::ITALIC),
-                underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+                underline,
+                ul_color: if underline == Ul::None { None } else { cell.underline_color().map(|c| resolve(c, colors, false)) },
                 strike: cell.flags.contains(Flags::STRIKEOUT),
             };
-            let can_merge = !wide && ch.is_ascii();
+            if boxdraw::handles(ch) && underline == Ul::None && !style.strike {
+                glyphs.push((row, col, ch, fg));
+                continue;
+            }
+            // 带组合符号（重音、emoji 变体、国旗等）的字符单独排版
+            let zerowidth = if hidden { None } else { cell.zerowidth() };
+            let class = if zerowidth.is_some() { Class::Free } else { char_class(ch, wide) };
             match segs.last_mut() {
-                Some(s) if can_merge && !s.wide && s.row == row && s.col + s.len == col && s.style == style => {
+                Some(s) if class != Class::Free && s.class == class && s.row == row && s.col + s.len == col && s.style == style => {
                     s.text.push(ch);
-                    s.len += 1;
+                    s.len += cells;
+                }
+                // 肤色修饰符接在前一个 emoji 后面，两个区域指示符拼成国旗
+                Some(s) if s.class == Class::Free && s.row == row && s.col + s.len == col && joins_previous(&s.text, ch) => {
+                    s.text.push(ch);
+                    s.len += cells;
                 }
                 _ => {
-                    if ch == ' ' && !style.underline && !style.strike {
+                    if ch == ' ' && style.underline == Ul::None && !style.strike {
                         continue; // 空格不必绘制
                     }
-                    segs.push(Segment { row, col, len: 1, text: ch.to_string(), style, wide: wide || !ch.is_ascii() });
+                    let mut text = ch.to_string();
+                    text.extend(zerowidth.into_iter().flatten());
+                    segs.push(Segment { row, col, len: cells, text, style, class });
                 }
+            }
+        }
+        // 文字里识别出的网址：按住 ⌘ 悬停时加下划线
+        if let Some(Hover::Url { line, start, end, .. }) = &self.hover {
+            let row = line + offset;
+            if row >= 0 && (row as usize) < self.size.rows {
+                let color = theme::accent();
+                links.push(LinkRun {
+                    row: row as usize,
+                    col: *start,
+                    len: end - start,
+                    link: Hyperlink::new(None::<String>, String::new()),
+                    color,
+                    hovered: true,
+                    styled: false,
+                });
             }
         }
         let shape = content.cursor.shape;
@@ -694,9 +844,111 @@ impl TerminalView {
             let (ch, wide) = cursor_char.unwrap_or((' ', false));
             CursorInfo { row: cursor_point.line.0.max(0) as usize, col: cursor_point.column.0, shape, ch, wide }
         });
-        let hist = self.term.grid().history_size();
-        Snapshot { segs, bgs, cursor, display_offset: content.display_offset, history: hist }
+        let hist = term.grid().history_size();
+        Snapshot { segs, glyphs, bgs, links, cursor, display_offset: content.display_offset, history: hist }
     }
+}
+
+/// 一段文字怎么排版
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Class {
+    /// 半角字符：一个字符一个字形，连续的合成一段、按格宽对齐
+    Narrow,
+    /// 中日韩全角字符：连续的合成一段，每个字占两格并居中
+    Wide,
+    /// 其他（带组合符号的字符、emoji、阿拉伯文等复杂文字）：每个单独排版
+    Free,
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
+}
+
+/// 这个字符在终端里单独占格，但要和前面的字符合在一起显示
+fn joins_previous(prev: &str, c: char) -> bool {
+    let mut it = prev.chars();
+    let first = it.next();
+    match c as u32 {
+        0x1F3FB..=0x1F3FF => first.is_some_and(|f| (f as u32) >= 0x1F000 || matches!(f as u32, 0x261D | 0x26F9 | 0x270A..=0x270D)),
+        _ if is_regional_indicator(c) => first.is_some_and(is_regional_indicator) && it.next().is_none(),
+        _ => false,
+    }
+}
+
+fn char_class(c: char, wide: bool) -> Class {
+    let u = c as u32;
+    if wide {
+        let cjk = matches!(u,
+            0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD);
+        if cjk { Class::Wide } else { Class::Free }
+    } else if u < 0x0590 || matches!(u, 0x1E00..=0x1FFF | 0x2010..=0x2027 | 0x2030..=0x2BFF | 0xE000..=0xF8FF) {
+        // 拉丁 / 希腊 / 西里尔字母、标点、箭头、数学符号、Nerd Font 图标（私用区）
+        Class::Narrow
+    } else {
+        Class::Free
+    }
+}
+
+/// 启动读 pty 线程和解析线程。
+///
+/// 读线程只做阻塞读取；解析线程把数据喂给终端状态，并负责「同步输出」的超时：
+/// 程序声明开始同步刷新后，数据会先缓存起来，150ms 内没收到结束标记就强制显示，
+/// 避免程序中途崩溃时屏幕一直卡住。
+fn spawn_io(mut reader: Box<dyn Read + Send>, term: SharedTerm, wake: mpsc::UnboundedSender<Wake>, dirty: Arc<AtomicBool>) {
+    // 有界队列：解析跟不上时读线程会阻塞，自然给远端施加背压
+    let (tx, rx) = std_mpsc::sync_channel::<Vec<u8>>(64);
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        let mut parser: Processor = Processor::new();
+        let notify = || {
+            // 界面还没处理上一次通知时不重复发送，每帧最多刷新一次
+            if !dirty.swap(true, Ordering::AcqRel) {
+                let _ = wake.unbounded_send(Wake::Dirty);
+            }
+        };
+        loop {
+            let first = match parser.sync_timeout().sync_timeout() {
+                Some(deadline) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(b) => Some(b),
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                        parser.stop_sync(&mut *term.lock());
+                        notify();
+                        continue;
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => None,
+                },
+                None => rx.recv().ok(),
+            };
+            let Some(mut bytes) = first else { break };
+            while bytes.len() < MAX_BATCH {
+                match rx.try_recv() {
+                    Ok(more) => bytes.extend_from_slice(&more),
+                    Err(_) => break,
+                }
+            }
+            parser.advance(&mut *term.lock(), &bytes);
+            notify();
+        }
+        {
+            let mut t = term.lock();
+            parser.stop_sync(&mut *t);
+            parser.advance(&mut *t, "\r\n\x1b[90m[连接已结束 · 按 Enter 重新连接]\x1b[0m\r\n".as_bytes());
+        }
+        let _ = wake.unbounded_send(Wake::Exited);
+    });
 }
 
 fn term_config() -> Config {
@@ -715,22 +967,65 @@ impl Focusable for TerminalView {
     }
 }
 
+/// 下划线样式（neovim 用波浪线标出诊断错误）
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ul {
+    None,
+    Single,
+    Double,
+    Curl,
+    Dotted,
+    Dashed,
+}
+
+fn underline_kind(f: Flags) -> Ul {
+    if f.contains(Flags::UNDERCURL) {
+        Ul::Curl
+    } else if f.contains(Flags::DOUBLE_UNDERLINE) {
+        Ul::Double
+    } else if f.contains(Flags::DOTTED_UNDERLINE) {
+        Ul::Dotted
+    } else if f.contains(Flags::DASHED_UNDERLINE) {
+        Ul::Dashed
+    } else if f.contains(Flags::UNDERLINE) {
+        Ul::Single
+    } else {
+        Ul::None
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Style {
     fg: Hsla,
     bold: bool,
     italic: bool,
-    underline: bool,
+    underline: Ul,
+    /// 程序单独指定的下划线颜色，没有时跟文字同色
+    ul_color: Option<Hsla>,
     strike: bool,
 }
 
 struct Segment {
     row: usize,
     col: usize,
+    /// 占用的格子数（宽字符占两格）
     len: usize,
     text: String,
     style: Style,
-    wide: bool,
+    class: Class,
+}
+
+/// 一段带链接的格子
+struct LinkRun {
+    row: usize,
+    col: usize,
+    len: usize,
+    link: Hyperlink,
+    color: Hsla,
+    /// 按住 ⌘ 悬停中
+    hovered: bool,
+    /// 文字本身已经有下划线，平时不再加点线
+    styled: bool,
 }
 
 struct CursorInfo {
@@ -743,36 +1038,102 @@ struct CursorInfo {
 
 struct Snapshot {
     segs: Vec<Segment>,
+    /// 自绘的线框 / 方块 / 盲文 / Powerline 字符
+    glyphs: Vec<(usize, usize, char, Hsla)>,
     bgs: Vec<(usize, usize, usize, Hsla)>,
+    links: Vec<LinkRun>,
     cursor: Option<CursorInfo>,
     display_offset: usize,
     history: usize,
 }
 
-fn term_font() -> Font {
-    font("Menlo")
-}
-
 fn cell_width(window: &mut Window) -> Pixels {
-    let font_id = window.text_system().resolve_font(&term_font());
+    let font_id = window.text_system().resolve_font(&termfont::font(false, false));
     window.text_system().advance(font_id, px(font_size()), 'm').map(|s| s.width).unwrap_or(px(font_size() * 0.6))
 }
 
 fn run_for(text: &str, style: &Style, color: Hsla) -> TextRun {
-    let mut f = term_font();
-    if style.bold {
-        f.weight = FontWeight::BOLD;
-    }
-    if style.italic {
-        f.style = FontStyle::Italic;
-    }
     TextRun {
         len: text.len(),
-        font: f,
+        font: termfont::font(style.bold, style.italic),
         color,
         background_color: None,
-        underline: style.underline.then(|| UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }),
+        underline: None,
         strikethrough: style.strike.then(|| gpui::StrikethroughStyle { thickness: px(1.), color: Some(color) }),
+    }
+}
+
+/// 按格子画一段文字。半角按格宽对齐；全角按两格对齐，并把比两格窄的字形居中
+#[allow(clippy::too_many_arguments)]
+fn paint_cells(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    style: &Style,
+    color: Hsla,
+    class: Class,
+    origin: Point<Pixels>,
+    cells: usize,
+    cell_w: Pixels,
+    line_h: Pixels,
+    font_size: Pixels,
+) {
+    let force = match class {
+        Class::Narrow => Some(cell_w),
+        Class::Wide => Some(cell_w * 2.0),
+        Class::Free => None,
+    };
+    let line = window.text_system().shape_line(text.to_string().into(), font_size, &[run_for(text, style, color)], force);
+    let mut origin = origin;
+    if class == Class::Wide && cells >= 2 {
+        // line.width 是字形本来的总宽度
+        let advance = line.width / (cells / 2) as f32;
+        let slack = cell_w * 2.0 - advance;
+        if slack > px(0.) {
+            origin.x += slack / 2.0;
+        }
+    }
+    let _ = line.paint(origin, line_h, window, cx);
+}
+
+/// 在一段文字下方画下划线。origin 是这段文字所在格子的左上角
+fn paint_underline(window: &mut Window, kind: Ul, origin: Point<Pixels>, width: Pixels, line_h: Pixels, font_size: f32, color: Hsla) {
+    let scale = window.scale_factor();
+    let snap = |v: f32| (v * scale).round() / scale;
+    let t = snap((font_size / 13.0).max(1.0));
+    let x0 = f32::from(origin.x);
+    let w = f32::from(width);
+    let y = snap(f32::from(origin.y) + f32::from(line_h) - (f32::from(line_h) * 0.12).max(2.0));
+    let rect = |window: &mut Window, x: f32, y: f32, w: f32, h: f32| {
+        window.paint_quad(fill(Bounds::new(point(px(snap(x)), px(y)), size(px(snap(x + w) - snap(x)), px(h))), color));
+    };
+    match kind {
+        Ul::None => {}
+        Ul::Single => rect(window, x0, y, w, t),
+        Ul::Double => {
+            rect(window, x0, y - t * 2.0, w, t);
+            rect(window, x0, y, w, t);
+        }
+        Ul::Curl => window.paint_underline(
+            point(px(x0), px(y - t)),
+            width,
+            &UnderlineStyle { thickness: px(t), color: Some(color), wavy: true },
+        ),
+        Ul::Dotted => {
+            let mut x = x0;
+            while x + t <= x0 + w + 0.01 {
+                rect(window, x, y, t, t);
+                x += t * 2.0;
+            }
+        }
+        Ul::Dashed => {
+            let (dash, gap) = (t * 4.0, t * 2.0);
+            let mut x = x0;
+            while x < x0 + w {
+                rect(window, x, y, dash.min(x0 + w - x), t);
+                x += dash + gap;
+            }
+        }
     }
 }
 
@@ -792,6 +1153,15 @@ impl Render for TerminalView {
         let layout = self.layout.clone();
         let (cur_cols, cur_rows) = (self.size.cols, self.size.rows);
         let scrolled = snap.display_offset > 0;
+        let offset_now = snap.display_offset;
+        // 悬停的链接指向哪里（OSC 8 链接的文字和目标可能不一样）
+        let hover_label = self.hover.as_ref().map(|h| match h {
+            Hover::Osc8(l) if l.uri().starts_with("file:") => {
+                let rest = l.uri()["file:".len()..].trim_start_matches("//");
+                format!("⌘+点击在「文件」中打开 {}", rest.find('/').map(|i| percent_decode(&rest[i..])).unwrap_or_default())
+            }
+            h => format!("⌘+点击打开 {}", h.target()),
+        });
 
         div()
             .id("terminal")
@@ -804,6 +1174,7 @@ impl Render for TerminalView {
             .pr_3()
             .py_1()
             .cursor_text()
+            .when(hover_label.is_some(), |d| d.cursor_pointer())
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -828,14 +1199,27 @@ impl Render for TerminalView {
                         for (row, col, w, color) in &snap.bgs {
                             window.paint_quad(fill(Bounds::new(at(*row, *col), size(cell_w * *w as f32, line_h)), *color));
                         }
+                        for (row, col, ch, color) in &snap.glyphs {
+                            boxdraw::paint(*ch, Bounds::new(at(*row, *col), size(cell_w, line_h)), f32::from(font_size), *color, window);
+                        }
                         for s in &snap.segs {
-                            let line = window.text_system().shape_line(
-                                s.text.clone().into(),
-                                font_size,
-                                &[run_for(&s.text, &s.style, s.style.fg)],
-                                if s.wide { None } else { Some(cell_w) },
-                            );
-                            let _ = line.paint(at(s.row, s.col), line_h, window, cx);
+                            paint_cells(window, cx, &s.text, &s.style, s.style.fg, s.class, at(s.row, s.col), s.len, cell_w, line_h, font_size);
+                            if s.style.underline != Ul::None {
+                                let o = at(s.row, s.col);
+                                let color = s.style.ul_color.unwrap_or(s.style.fg);
+                                paint_underline(window, s.style.underline, o, cell_w * s.len as f32, line_h, f32::from(font_size), color);
+                            }
+                        }
+                        // 链接：OSC 8 超链接平时有淡淡的点线，按住 ⌘ 悬停时换成实线
+                        for l in &snap.links {
+                            let (kind, color) = if l.hovered {
+                                (Ul::Single, theme::accent())
+                            } else if !l.styled {
+                                (Ul::Dotted, l.color.opacity(0.55))
+                            } else {
+                                continue;
+                            };
+                            paint_underline(window, kind, at(l.row, l.col), cell_w * l.len as f32, line_h, f32::from(font_size), color);
                         }
                         // 光标
                         if let Some(c) = &snap.cursor {
@@ -854,16 +1238,13 @@ impl Render for TerminalView {
                                         )),
                                         _ => {
                                             window.paint_quad(fill(Bounds::new(origin, size(w, line_h)), color));
-                                            if c.ch != ' ' && c.ch != '\0' {
+                                            if boxdraw::handles(c.ch) {
+                                                boxdraw::paint(c.ch, Bounds::new(origin, size(w, line_h)), f32::from(font_size), theme::term_bg(), window);
+                                            } else if c.ch != ' ' && c.ch != '\0' {
                                                 let text = c.ch.to_string();
-                                                let st = Style { fg: theme::term_bg(), bold: false, italic: false, underline: false, strike: false };
-                                                let line = window.text_system().shape_line(
-                                                    text.clone().into(),
-                                                    font_size,
-                                                    &[run_for(&text, &st, theme::term_bg())],
-                                                    if c.wide { None } else { Some(cell_w) },
-                                                );
-                                                let _ = line.paint(origin, line_h, window, cx);
+                                                let st = Style { fg: theme::term_bg(), bold: false, italic: false, underline: Ul::None, ul_color: None, strike: false };
+                                                let class = char_class(c.ch, c.wide);
+                                                paint_cells(window, cx, &text, &st, theme::term_bg(), class, origin, if c.wide { 2 } else { 1 }, cell_w, line_h, font_size);
                                             }
                                         }
                                     }
@@ -874,7 +1255,7 @@ impl Render for TerminalView {
                         if let (Some(text), Some(c)) = (marked.as_ref(), &snap.cursor) {
                             let run = TextRun {
                                 len: text.len(),
-                                font: term_font(),
+                                font: termfont::font(false, false),
                                 color: theme::text(),
                                 background_color: Some(theme::selected()),
                                 underline: Some(UnderlineStyle { thickness: px(1.), color: Some(theme::accent()), wavy: false }),
@@ -911,10 +1292,35 @@ impl Render for TerminalView {
                                 e.update(cx, |t, cx| t.on_mouse_up(ev, cx));
                             }
                         });
+                        // 鼠标不动、只按下或松开 ⌘ 时也要更新链接高亮
+                        let e = entity_paint.clone();
+                        window.on_modifiers_changed(move |ev: &ModifiersChangedEvent, window, cx| {
+                            let pos = window.mouse_position();
+                            e.update(cx, |t, cx| t.update_hover(pos, ev.modifiers.platform, cx));
+                        });
                     },
                 )
                 .size_full(),
             )
+            .when_some(hover_label, |d, label| {
+                // 外层占满宽度，提示框按文字长短伸缩，太长时省略
+                d.child(div().absolute().bottom_1().left_2().right_5().flex().child(
+                    div()
+                        .min_w(px(0.))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_md()
+                        .bg(theme::card())
+                        .border_1()
+                        .border_color(theme::border())
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label),
+                ))
+            })
             .when(scrolled, |d| {
                 d.child(
                     div().absolute().bottom_3().right_5().child(
@@ -931,10 +1337,10 @@ impl Render for TerminalView {
                             .cursor_pointer()
                             .hover(|s| s.text_color(theme::text()))
                             .shadow_md()
-                            .child(format!("↓ 回到底部（上方 {} 行）", snap_offset_label(self.term.grid().display_offset())))
+                            .child(format!("↓ 回到底部（上方 {} 行）", snap_offset_label(offset_now)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.term.scroll_display(Scroll::Bottom);
+                                this.term.lock().scroll_display(Scroll::Bottom);
                                 window.focus(&this.focus);
                                 cx.notify();
                             })),
@@ -988,7 +1394,7 @@ impl EntityInputHandler for TerminalView {
         // 让输入法候选框出现在光标附近
         let cell_w = cell_width(window);
         let lh = px(line_height());
-        let p = self.term.grid().cursor.point;
+        let p = self.term.lock().grid().cursor.point;
         Some(Bounds::new(
             point(element_bounds.origin.x + cell_w * p.column.0 as f32, element_bounds.origin.y + lh * p.line.0 as f32),
             size(cell_w, lh),
@@ -1083,18 +1489,13 @@ fn key_to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
 
 // ------------------------------------------------------------------ 颜色
 
-const ANSI: [u32; 16] = [
-    0x2e2d2a, 0xe5675f, 0x8cc47c, 0xe3b55b, 0x6fa3e0, 0xc792ea, 0x6fc2c0, 0xd6d4cf,
-    0x6c6b66, 0xff8a80, 0xa8e090, 0xf2d07a, 0x8dbbf5, 0xdbaaf5, 0x8ee0dd, 0xf6f5f2,
-];
-
 fn rgb_to_hsla(c: Rgb) -> Hsla {
     rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32).into()
 }
 
 fn indexed(i: u8) -> Hsla {
     match i {
-        0..=15 => rgb(ANSI[i as usize]).into(),
+        0..=15 => theme::ansi(i as usize),
         16..=231 => {
             let i = i - 16;
             let v = |x: u8| if x == 0 { 0 } else { 55 + x * 40 };
@@ -1138,6 +1539,22 @@ fn resolve(c: Color, colors: &alacritty_terminal::term::color::Colors, bold: boo
     }
 }
 
+/// 调色板序号（0–255 为索引色，256 起为前景 / 背景 / 光标）在当前主题下的颜色
+fn color_for_index(index: usize) -> Hsla {
+    match index {
+        0..=255 => indexed(index as u8),
+        i if i == NamedColor::Background as usize => theme::term_bg(),
+        i if i == NamedColor::Cursor as usize => theme::accent(),
+        _ => theme::text(),
+    }
+}
+
+fn hsla_to_rgb(c: Hsla) -> Rgb {
+    let c: gpui::Rgba = c.into();
+    let v = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Rgb { r: v(c.r), g: v(c.g), b: v(c.b) }
+}
+
 fn named_bright(n: NamedColor) -> NamedColor {
     match n {
         NamedColor::Black => NamedColor::BrightBlack,
@@ -1157,7 +1574,7 @@ mod tests {
     use super::*;
 
     fn term(cols: usize, rows: usize) -> Term<Listener> {
-        Term::new(term_config(), &TermSize { cols, rows }, Listener(Rc::new(RefCell::new(vec![]))))
+        Term::new(term_config(), &TermSize { cols, rows }, Listener(Arc::new(Mutex::new(vec![]))))
     }
 
     #[test]
@@ -1195,11 +1612,113 @@ mod tests {
         assert_eq!(t.selection_to_string().as_deref(), Some("hello world\nsecond line\n"));
     }
 
+    /// 用通道模拟 pty：测试里可以控制什么时候来数据、什么时候断开
+    struct ChanReader(std_mpsc::Receiver<Vec<u8>>, Vec<u8>);
+    impl Read for ChanReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.is_empty() {
+                match self.0.recv() {
+                    Ok(v) => self.1 = v,
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = buf.len().min(self.1.len());
+            buf[..n].copy_from_slice(&self.1[..n]);
+            self.1.drain(..n);
+            Ok(n)
+        }
+    }
+
+    fn row_text(t: &SharedTerm, line: i32) -> String {
+        let t = t.lock();
+        let row = &t.grid()[Line(line)];
+        (0..t.columns())
+            .map(|c| &row[Column(c)])
+            .filter(|c| !c.flags.contains(Flags::WIDE_CHAR_SPACER))
+            .map(|c| c.c)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn background_parsing_and_sync_timeout() {
+        let shared: SharedTerm = Arc::new(FairMutex::new(term(40, 5)));
+        let (data_tx, data_rx) = std_mpsc::channel();
+        let (wake_tx, mut wake_rx) = mpsc::unbounded();
+        spawn_io(Box::new(ChanReader(data_rx, vec![])), shared.clone(), wake_tx, Arc::new(AtomicBool::new(false)));
+
+        data_tx.send(b"hello".to_vec()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(row_text(&shared, 0), "hello");
+        assert!(matches!(wake_rx.try_next(), Ok(Some(Wake::Dirty))));
+
+        // 开始同步刷新后数据先缓存；收不到结束标记，超时后也要显示出来
+        data_tx.send(b"\r\n\x1b[?2026hworld".to_vec()).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(row_text(&shared, 1), "");
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(row_text(&shared, 1), "world");
+
+        // 断开后写入结束提示并通知界面
+        drop(data_tx);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(row_text(&shared, 2).contains("连接已结束"));
+        let mut got_exit = false;
+        while let Ok(Some(w)) = wake_rx.try_next() {
+            got_exit |= matches!(w, Wake::Exited);
+        }
+        assert!(got_exit);
+    }
+
+    #[test]
+    fn underline_styles() {
+        let mut t = term(40, 3);
+        let mut p: Processor = Processor::new();
+        p.advance(&mut t, b"\x1b[4:3mA\x1b[4:2mB\x1b[4mC\x1b[0mD");
+        let row = &t.grid()[Line(0)];
+        let kinds: Vec<Ul> = (0..4).map(|c| underline_kind(row[Column(c)].flags)).collect();
+        assert_eq!(kinds, vec![Ul::Curl, Ul::Double, Ul::Single, Ul::None]);
+    }
+
     #[test]
     fn urls() {
         let line: Vec<char> = "see (https://example.com/a?b=1). ok".chars().collect();
-        assert_eq!(find_url(&line, 10).as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(find_url(&line, 10), Some(("https://example.com/a?b=1".to_string(), 5, 30)));
         assert_eq!(find_url(&line, 1), None);
+        // 括号不算网址的一部分
+        assert_eq!(find_url(&line, 4), None);
+    }
+
+    #[test]
+    fn osc8_hyperlinks() {
+        let mut t = term(40, 3);
+        let mut p: Processor = Processor::new();
+        p.advance(&mut t, b"\x1b]8;;file://srv/home/a%20b.txt\x1b\\a b.txt\x1b]8;;\x1b\\ x");
+        let row = &t.grid()[Line(0)];
+        let link = row[Column(0)].hyperlink().expect("hyperlink");
+        assert_eq!(link.uri(), "file://srv/home/a%20b.txt");
+        assert_eq!(row[Column(6)].hyperlink().as_ref(), Some(&link));
+        assert!(row[Column(8)].hyperlink().is_none());
+        assert_eq!(percent_decode("/home/a%20b.txt"), "/home/a b.txt");
+        assert_eq!(percent_decode("/x%2"), "/x%2");
+        assert_eq!(percent_decode("/%E4%B8%AD"), "/中");
+    }
+
+    #[test]
+    fn char_classes() {
+        assert_eq!(char_class('a', false), Class::Narrow);
+        assert_eq!(char_class('é', false), Class::Narrow);
+        assert_eq!(char_class('→', false), Class::Narrow);
+        assert_eq!(char_class('\u{e0a0}', false), Class::Narrow); // Nerd Font 图标
+        assert_eq!(char_class('中', true), Class::Wide);
+        assert_eq!(char_class('한', true), Class::Wide);
+        assert_eq!(char_class('😀', true), Class::Free);
+        assert_eq!(char_class('ש', false), Class::Free);
+        assert!(joins_previous("👍", '\u{1F3FD}'));
+        assert!(joins_previous("🇨", '🇳'));
+        assert!(!joins_previous("🇨🇳", '🇺'));
+        assert!(!joins_previous("a", '\u{1F3FD}'));
     }
 
     #[test]

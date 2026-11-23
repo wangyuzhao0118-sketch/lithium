@@ -6,12 +6,26 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// 调试用：环境变量 `SSHDESK_SLOW_ANIM=10` 让所有动画慢 10 倍，方便截图检查中间帧
+fn ms(n: u64) -> Duration {
+    use std::sync::OnceLock;
+    static SLOW: OnceLock<u64> = OnceLock::new();
+    let k = *SLOW.get_or_init(|| std::env::var("SSHDESK_SLOW_ANIM").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
+    Duration::from_millis(n * k)
+}
+
 /// 面板展开 / 收起
-pub const PANEL: Duration = Duration::from_millis(220);
+pub fn panel() -> Duration {
+    ms(220)
+}
 /// 内容淡入（切换页面、右侧栏模式）
-pub const FADE: Duration = Duration::from_millis(180);
+pub fn fade() -> Duration {
+    ms(180)
+}
 /// 数值变化（进度条）
-pub const VALUE: Duration = Duration::from_millis(450);
+pub fn value() -> Duration {
+    ms(450)
+}
 
 /// 先快后慢
 pub fn ease_out(t: f32) -> f32 {
@@ -97,7 +111,7 @@ pub fn frame_needed() -> bool {
 pub fn smooth(key: &str, target: f32) -> f32 {
     VALUES.with(|v| {
         let mut v = v.borrow_mut();
-        let t = v.entry(key.to_string()).or_insert_with(|| Tween::new(0.0, VALUE));
+        let t = v.entry(key.to_string()).or_insert_with(|| Tween::new(0.0, value()));
         t.set(target);
         if t.running() {
             keep_going();

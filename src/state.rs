@@ -11,11 +11,18 @@ pub struct UiState {
     pub right_w: f32,
     pub show_hidden: bool,
     pub right_mode: String,
+    /// 配色主题的 key（见 theme::THEMES）
+    pub theme: String,
+    /// 终端字体、字号、行距
+    pub term_font: String,
+    pub term_size: f32,
+    pub term_line: f32,
 }
 
 impl Default for UiState {
     fn default() -> Self {
-        Self { host: None, tab: "overview".into(), show_left: true, show_right: true, right_w: 560.0, show_hidden: true, right_mode: "terminal".into() }
+        Self { host: None, tab: "overview".into(), show_left: true, show_right: true, right_w: 560.0, show_hidden: true, right_mode: "terminal".into(), theme: "dark".into(),
+            term_font: "Menlo".into(), term_size: 13.0, term_line: 1.32 }
     }
 }
 
@@ -50,6 +57,10 @@ impl UiState {
                 "right_w" => st.right_w = v.parse().unwrap_or(st.right_w),
                 "show_hidden" => st.show_hidden = b,
                 "right_mode" => st.right_mode = v.to_string(),
+                "theme" => st.theme = v.to_string(),
+                "term_font" if !v.is_empty() => st.term_font = v.to_string(),
+                "term_size" => st.term_size = v.parse().unwrap_or(st.term_size),
+                "term_line" => st.term_line = v.parse().unwrap_or(st.term_line),
                 _ => {}
             }
         }
@@ -58,7 +69,7 @@ impl UiState {
 
     pub fn serialize(&self) -> String {
         format!(
-            "host={}\ntab={}\nshow_left={}\nshow_right={}\nright_w={:.0}\nshow_hidden={}\nright_mode={}\n",
+            "host={}\ntab={}\nshow_left={}\nshow_right={}\nright_w={:.0}\nshow_hidden={}\nright_mode={}\ntheme={}\nterm_font={}\nterm_size={}\nterm_line={}\n",
             self.host.as_deref().unwrap_or(""),
             self.tab,
             self.show_left as u8,
@@ -66,6 +77,10 @@ impl UiState {
             self.right_w,
             self.show_hidden as u8,
             self.right_mode,
+            self.theme,
+            self.term_font,
+            self.term_size,
+            self.term_line,
         )
     }
 }
@@ -84,6 +99,10 @@ mod tests {
             right_w: 640.0,
             show_hidden: false,
             right_mode: "disk".into(),
+            theme: "light".into(),
+            term_font: "JetBrainsMono Nerd Font Mono".into(),
+            term_size: 14.0,
+            term_line: 1.5,
         };
         assert_eq!(UiState::parse(&st.serialize()), st);
         assert_eq!(UiState::parse("garbage\nright_w=abc\n"), UiState::default());

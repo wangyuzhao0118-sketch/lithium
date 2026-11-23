@@ -1,4 +1,6 @@
 mod anim;
+mod boxdraw;
+mod termfont;
 mod docker;
 mod forward;
 mod input;
@@ -31,10 +33,12 @@ use transfer::{TransferDone, Transfers};
 use remote::{FileEntry, Proc, Service, fmt_bytes, fmt_duration, fmt_time};
 use terminal::{TerminalEvent, TerminalView};
 
-actions!(sshdesk, [Quit, ToggleLeft, ToggleRight, Refresh, NewTerminal, CloseTerminal, NextTerminal, PrevTerminal, FocusSearch, ShowTerminal, ShowDisk, ShowVideo, ShowTransfers, ShowPreview]);
+actions!(sshdesk, [Quit, ToggleLeft, ToggleRight, Refresh, NewTerminal, CloseTerminal, NextTerminal, PrevTerminal, FocusSearch, ShowTerminal, ShowDisk, ShowVideo, ShowTransfers, ShowPreview, ToggleTheme, TermSettings]);
 actions!(files, [FileUp, FileDown, FileOpen, FileParent, FilePreview]);
 
 const TOPBAR_H: f32 = 40.0;
+/// 左侧栏底部和「文件」页底部操作栏的高度（含上边框），两条分隔线齐平
+const FOOTER_H: f32 = 46.0;
 const HIST: usize = 60;
 const LEFT_W: f32 = 232.0;
 
@@ -168,6 +172,32 @@ enum ProcSort {
     Name,
 }
 
+/// 进程表里可以按宽度省略的列
+#[derive(Clone, Copy)]
+struct ProcCols {
+    user: bool,
+    rss: bool,
+    etime: bool,
+}
+
+impl ProcCols {
+    /// 先保证命令列至少 100 宽，剩下的空间按 用户 → RSS → 运行时长 的顺序放
+    fn fit(center_w: f32) -> ProcCols {
+        let mut budget = center_w - 72.0 - (64.0 + 150.0 + 60.0 + 60.0) - 4.0 * 12.0 - 100.0;
+        let mut take = |w: f32| {
+            let ok = budget >= w + 12.0;
+            if ok {
+                budget -= w + 12.0;
+            }
+            ok
+        };
+        let user = take(90.0);
+        let rss = take(70.0);
+        let etime = take(90.0);
+        ProcCols { user, rss, etime }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum SvcFilter {
     All,
@@ -285,10 +315,14 @@ struct SshDesk {
     svc_scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
     resizing: bool,
+    /// 中间区域的宽度（上一次渲染时），用来决定表格显示哪些列
+    center_w: f32,
     notice: Option<Notice>,
     show_hidden: bool,
     search: Searches,
     dialog: Option<Dialog>,
+    /// 终端外观面板（字体、字号、行距）是否打开
+    term_settings: bool,
     saved: state::UiState,
     _subs: Vec<Subscription>,
     _poller: Task<()>,
@@ -330,6 +364,10 @@ impl SshDesk {
             })
             .collect();
         let saved = state::UiState::load();
+        theme::set(&saved.theme);
+        termfont::set_family(&saved.term_font);
+        termfont::set_font_size(saved.term_size);
+        termfont::set_line_factor(saved.term_line);
         let transfers = cx.new(Transfers::new);
         let mut subs: Vec<Subscription> = subs;
         subs.push(cx.subscribe(&transfers, |this, _, ev: &TransferDone, cx| this.on_transfer_done(ev, cx)));
@@ -350,8 +388,8 @@ impl SshDesk {
             tab: Tab::from_key(&saved.tab),
             show_left: saved.show_left,
             show_right: saved.show_right,
-            left_t: anim::Tween::new(if saved.show_left { 1.0 } else { 0.0 }, anim::PANEL).with_ease(anim::ease_in_out),
-            right_t: anim::Tween::new(if saved.show_right { 1.0 } else { 0.0 }, anim::PANEL).with_ease(anim::ease_in_out),
+            left_t: anim::Tween::new(if saved.show_left { 1.0 } else { 0.0 }, anim::panel()).with_ease(anim::ease_in_out),
+            right_t: anim::Tween::new(if saved.show_right { 1.0 } else { 0.0 }, anim::panel()).with_ease(anim::ease_in_out),
             notice_seq: 0,
             notice_timer: 0,
             fwd_checking: false,
@@ -373,10 +411,12 @@ impl SshDesk {
                 .map(|f| FwdEntry { f, status: FwdStatus::Waiting, last_try: None })
                 .collect(),
             resizing: false,
+            center_w: 1000.0,
             notice: None,
             show_hidden: saved.show_hidden,
             search,
             dialog: None,
+            term_settings: false,
             saved,
             _subs: subs,
             _poller: poller,
@@ -392,7 +432,19 @@ impl SshDesk {
             right_w: self.right_w,
             show_hidden: self.show_hidden,
             right_mode: self.right_mode.key().into(),
+            theme: theme::current().key.into(),
+            term_font: termfont::family().to_string(),
+            term_size: termfont::font_size(),
+            term_line: termfont::line_factor(),
         }
+    }
+
+    /// 切到下一个主题，所有窗口和终端立即重绘
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let p = theme::next();
+        self.notify_user(format!("已切换到{}主题", p.name), false);
+        self.save_state();
+        cx.refresh_windows();
     }
 
     /// 状态有变化时写盘（在定时器里调用，代价很小）
@@ -514,9 +566,143 @@ impl SshDesk {
         let mut args = remote::mux_args();
         args.push(host.to_string());
         let terminal = cx.new(|cx| TerminalView::new("ssh", args, cx));
-        // 标题变化或会话结束时刷新标签栏
-        cx.subscribe(&terminal, |_, _, _: &TerminalEvent, cx| cx.notify()).detach();
+        // 标题变化或会话结束时刷新标签栏；终端里 ⌘+点击服务器上的文件链接时在「文件」页打开
+        cx.subscribe(&terminal, |this, _, ev: &TerminalEvent, cx| {
+            if let TerminalEvent::OpenPath(p) = ev {
+                this.open_remote_path(p.clone(), cx);
+            }
+            cx.notify()
+        })
+        .detach();
         terminal
+    }
+
+    /// 打开服务器上的路径：文件夹在「文件」页进入，文件选中并在右侧预览
+    fn open_remote_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let q = remote::sh_quote(&path);
+        self.run(false, format!("if [ -d {q} ]; then echo d; elif [ -e {q} ]; then echo f; fi"), cx, Box::new(move |app, host, res, cx| {
+            if app.current.as_deref() != Some(host) {
+                return;
+            }
+            // 直接切页面，不走 on_tab_enter，避免默认目录的读取覆盖这里的结果
+            match res.as_deref().map(str::trim) {
+                Ok("d") => {
+                    app.tab = Tab::Files;
+                    app.load_dir(path, cx);
+                }
+                Ok("f") => {
+                    app.tab = Tab::Files;
+                    let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                    app.right_mode = RightMode::Preview;
+                    app.show_right = true;
+                    app.load_dir_select(remote::parent(&path), Some(name), cx);
+                }
+                _ => app.notify_user(format!("服务器上找不到 {path}"), true),
+            }
+        }));
+    }
+
+    // ---------------------------------------------------------------- 终端外观
+
+    fn set_term_font(&mut self, change: impl FnOnce(), cx: &mut Context<Self>) {
+        change();
+        self.save_state();
+        cx.refresh_windows();
+    }
+
+    fn render_term_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = termfont::family();
+        let size = termfont::font_size();
+        let line = termfont::line_factor();
+        let families = termfont::monospace_families();
+        let fallbacks = termfont::fallbacks().join(" → ");
+        let label = |t: &'static str| div().text_xs().text_color(theme::faint()).child(t);
+        let seg = |id: gpui::ElementId, text: SharedString, active: bool| {
+            div().id(id).px_2p5().py(px(3.)).rounded_sm().text_xs().cursor_pointer()
+                .when(active, |d| d.bg(theme::selected()).text_color(theme::text()))
+                .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.text_color(theme::text())))
+                .child(text)
+        };
+        div()
+            .id("term-settings-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, w, cx| {
+                this.term_settings = false;
+                this.focus_terminal(w, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("term-settings")
+                    .absolute()
+                    .top(px(TOPBAR_H + 6.))
+                    .right(px(10.))
+                    .w(px(300.))
+                    .p_4()
+                    .rounded_xl()
+                    .bg(theme::card())
+                    .border_1()
+                    .border_color(theme::border())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("终端外观"))
+                    .child(label("字体"))
+                    .child(
+                        div().id("term-font-list").max_h(px(190.)).overflow_y_scroll().rounded_md().border_1().border_color(theme::border()).p_1()
+                            .children(families.into_iter().enumerate().map(|(i, name)| {
+                                let active = name.as_str() == current.as_ref();
+                                let n = name.clone();
+                                div().id(("term-font", i)).px_2().py_1().rounded_sm().flex().items_center().gap_2().cursor_pointer()
+                                    .when(active, |d| d.bg(theme::selected()))
+                                    .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
+                                    .child(div().w(px(12.)).text_xs().text_color(theme::accent()).child(if active { "✓" } else { "" }))
+                                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                        .font_family(name.clone()).text_sm().child(name))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let n = n.clone();
+                                        this.set_term_font(move || termfont::set_family(&n), cx);
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div().mt_1().flex().items_center().justify_between()
+                            .child(label("字号"))
+                            .child(div().flex().items_center().gap_2()
+                                .child(button("term-size-down", "−", true).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_term_font(move || termfont::set_font_size(size - 1.0), cx);
+                                })))
+                                .child(div().w(px(28.)).text_center().text_sm().child(format!("{size:.0}")))
+                                .child(button("term-size-up", "+", true).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_term_font(move || termfont::set_font_size(size + 1.0), cx);
+                                })))),
+                    )
+                    .child(
+                        div().flex().items_center().justify_between()
+                            .child(label("行距"))
+                            .child(div().flex().p(px(2.)).gap(px(2.)).rounded_md().bg(theme::sidebar()).border_1().border_color(theme::border())
+                                .children(termfont::LINE_PRESETS.iter().enumerate().map(|(i, (name, v))| {
+                                    let v = *v;
+                                    seg(("term-line", i).into(), (*name).into(), (line - v).abs() < 0.01)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.set_term_font(move || termfont::set_line_factor(v), cx)))
+                                }))),
+                    )
+                    .child(div().mt_1().text_xs().text_color(theme::faint()).child(format!("缺字时依次使用：{fallbacks}")))
+                    .child(
+                        div().flex().justify_end().child(button("term-font-reset", "恢复默认", true).on_click(cx.listener(|this, _, _, cx| {
+                            this.set_term_font(|| {
+                                termfont::set_family(termfont::DEFAULT_FAMILY);
+                                termfont::set_font_size(termfont::DEFAULT_SIZE);
+                                termfont::set_line_factor(termfont::DEFAULT_LINE);
+                            }, cx);
+                        }))),
+                    )
+                    .with_animation("term-settings-in", Animation::new(anim::fade()).with_easing(anim::ease_out), |d, t| d.opacity(t)),
+            )
     }
 
     fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -758,6 +944,14 @@ impl SshDesk {
                 Err(e) => app.notify_user(format!("无法打开目录：{e}"), true),
             }
             if app.current.as_deref() == Some(host) {
+                // 指定了要选中的文件时，把它滚到列表中间
+                let sel = app.session().and_then(|s| s.sel_file.clone());
+                if let Some(name) = sel {
+                    let vis = app.visible_files(cx);
+                    if let Some(ix) = app.session().and_then(|s| vis.iter().position(|&i| s.files[i].name == name)) {
+                        app.files_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+                    }
+                }
                 app.sync_preview(cx);
             }
         }));
@@ -1000,11 +1194,12 @@ impl SshDesk {
         }
         self.forwards.push(FwdEntry { f: f.clone(), status: FwdStatus::Waiting, last_try: None });
         self.save_forwards();
-        self.start_forward(f.local, cx);
+        self.start_forward(f.local, false, cx);
     }
 
     /// 在后台建立转发（按本地端口识别）
-    fn start_forward(&mut self, local: u16, cx: &mut Context<Self>) {
+    /// `quiet`：自动恢复时成功就不弹提示（失败原因在端口转发页里能看到）
+    fn start_forward(&mut self, local: u16, quiet: bool, cx: &mut Context<Self>) {
         let Some(e) = self.forwards.iter_mut().find(|e| e.f.local == local) else { return };
         e.status = FwdStatus::Starting;
         e.last_try = Some(Instant::now());
@@ -1020,8 +1215,9 @@ impl SshDesk {
                     };
                 }
                 match res {
-                    Ok(()) => app.notify_user(format!("已转发 {} → {}:{}", f.url(), f.host, f.remote), false),
-                    Err(e) => app.notify_user(format!("端口转发失败：{e}"), true),
+                    Ok(()) if !quiet => app.notify_user(format!("已转发 {} → {}:{}", f.url(), f.host, f.remote), false),
+                    Err(e) if !quiet => app.notify_user(format!("端口转发失败：{e}"), true),
+                    _ => {}
                 }
                 cx.notify();
             })
@@ -1079,7 +1275,7 @@ impl SshDesk {
             }
         }
         for local in retry {
-            self.start_forward(local, cx);
+            self.start_forward(local, true, cx);
         }
     }
 
@@ -1418,7 +1614,7 @@ impl SshDesk {
             .child(div().h(px(TOPBAR_H)).flex_shrink_0().window_control_area(WindowControlArea::Drag))
             .child(
                 div().px_4().pb_3().flex().items_center().gap_2().child(
-                    div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).child("SSH Desk"),
+                    div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).child("Lithium"),
                 ),
             )
             .child(
@@ -1497,7 +1693,7 @@ impl SshDesk {
                 )
             })
             .child(
-                div().p_2().border_t_1().border_color(theme::border()).child(
+                div().h(px(FOOTER_H)).flex_shrink_0().px_2().flex().flex_col().justify_center().border_t_1().border_color(theme::border()).child(
                     div()
                         .id("edit-config")
                         .px_2()
@@ -1526,7 +1722,7 @@ impl SshDesk {
     fn render_topbar(&self, lt: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.current {
             Some(h) => format!("{h}  ·  {}", self.tab.label()),
-            None => "SSH Desk".into(),
+            None => "Lithium".into(),
         };
         let s = self.session();
         let status = s.map(|s| {
@@ -1560,6 +1756,14 @@ impl SshDesk {
                 d.child(div().flex().items_center().gap_1p5().text_xs().text_color(theme::muted())
                     .child(div().size(px(6.)).rounded_full().bg(color)).child(text))
             })
+            // 主题切换：深色时显示太阳（点了变浅色），浅色时显示月亮
+            .child(
+                div().id("toggle-theme").w(px(22.)).h(px(22.)).flex().items_center().justify_center().rounded_md()
+                    .text_sm().text_color(theme::faint()).cursor_pointer()
+                    .hover(|s| s.text_color(theme::text()).bg(theme::hover()))
+                    .child(if theme::current().is_dark { "☀" } else { "☾" })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+            )
             .when(!self.show_right, |d| {
                 d.child(
                     div().id("toggle-right").text_sm().text_color(theme::faint()).cursor_pointer()
@@ -1765,6 +1969,7 @@ impl SshDesk {
         } else {
             format!("匹配 {} / {}", rows.len(), s.procs.len())
         };
+        let cols = ProcCols::fit(self.center_w);
         let header = |id: &'static str, text: &'static str, w: Option<f32>, sort: Option<ProcSort>| {
             let active = sort.is_some() && sort == Some(s.proc_sort);
             let mut d = div().id(id).whitespace_nowrap().text_color(if active { theme::accent() } else { theme::faint() });
@@ -1795,11 +2000,11 @@ impl SshDesk {
                 div().mx_6().px_3().py_2().flex().gap_3().text_xs().border_b_1().border_color(theme::border())
                     .child(header("h-pid", "PID", Some(64.), Some(ProcSort::Pid)))
                     .child(header("h-name", "名称", Some(150.), Some(ProcSort::Name)))
-                    .child(header("h-user", "用户", Some(90.), None))
+                    .when(cols.user, |d| d.child(header("h-user", "用户", Some(90.), None)))
                     .child(header("h-cpu", "CPU %", Some(60.), Some(ProcSort::Cpu)))
                     .child(header("h-mem", "内存 %", Some(60.), Some(ProcSort::Mem)))
-                    .child(header("h-rss", "RSS", Some(70.), None))
-                    .child(header("h-time", "运行时长", Some(90.), None))
+                    .when(cols.rss, |d| d.child(header("h-rss", "RSS", Some(70.), None)))
+                    .when(cols.etime, |d| d.child(header("h-time", "运行时长", Some(90.), None)))
                     .child(header("h-cmd", "命令", None, None)),
             )
             .child(
@@ -1811,7 +2016,7 @@ impl SshDesk {
                                 let Some(s) = this.session() else { return vec![] };
                                 let sel = s.sel_pid;
                                 let items: Vec<Proc> = range.filter_map(|i| rows.get(i).and_then(|&j| s.procs.get(j)).cloned()).collect();
-                                items.into_iter().map(|p| Self::proc_row(p, sel, cx)).collect()
+                                items.into_iter().map(|p| Self::proc_row(p, sel, cols, cx)).collect()
                             }))
                             .track_scroll(self.procs_scroll.clone())
                             .flex_1(),
@@ -1820,11 +2025,12 @@ impl SshDesk {
             )
     }
 
-    fn proc_row(p: Proc, sel: Option<u32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn proc_row(p: Proc, sel: Option<u32>, cols: ProcCols, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pid = p.pid;
         let active = sel == Some(pid);
         div()
             .id(("proc", pid as usize))
+            .w_full()
             .h(px(26.))
             .px_3()
             .flex()
@@ -1838,11 +2044,11 @@ impl SshDesk {
             .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
             .child(cell(64.).font_family("Menlo").text_color(theme::muted()).child(pid.to_string()))
             .child(cell(150.).child(p.name))
-            .child(cell(90.).text_color(theme::muted()).child(p.user))
+            .when(cols.user, |d| d.child(cell(90.).text_color(theme::muted()).child(p.user)))
             .child(cell(60.).font_family("Menlo").text_color(if p.cpu > 50.0 { theme::warn() } else { theme::text() }).child(format!("{:.1}", p.cpu)))
             .child(cell(60.).font_family("Menlo").child(format!("{:.1}", p.mem)))
-            .child(cell(70.).font_family("Menlo").text_color(theme::muted()).child(fmt_bytes(p.rss as f64)))
-            .child(cell(90.).font_family("Menlo").text_color(theme::muted()).child(p.etime))
+            .when(cols.rss, |d| d.child(cell(70.).font_family("Menlo").text_color(theme::muted()).child(fmt_bytes(p.rss as f64))))
+            .when(cols.etime, |d| d.child(cell(90.).font_family("Menlo").text_color(theme::muted()).child(p.etime)))
             .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family("Menlo").text_color(theme::faint()).child(p.args))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(s) = this.session_mut() {
@@ -1956,6 +2162,7 @@ impl SshDesk {
         let color = match x.active.as_str() { "active" => theme::ok(), "failed" => theme::bad(), _ => theme::faint() };
         div()
             .id(("svc", i))
+            .w_full()
             .h(px(26.))
             .px_3()
             .flex()
@@ -2225,7 +2432,7 @@ impl SshDesk {
                             .hover(|s| s.bg(theme::hover()))
                             .child(div().size(px(12.)).flex().items_center().justify_center().rounded_sm().border_1()
                                 .border_color(if show_hidden { theme::accent() } else { theme::border() })
-                                .when(show_hidden, |d| d.bg(theme::accent()).text_color(theme::bg()).child(div().text_size(px(9.)).child("✓"))))
+                                .when(show_hidden, |d| d.bg(theme::accent()).text_color(theme::on_accent()).child(div().text_size(px(9.)).child("✓"))))
                             .child(format!("隐藏文件（{hidden_count}）"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_hidden = !this.show_hidden;
@@ -2271,7 +2478,7 @@ impl SshDesk {
                     }),
             )
             .child(
-                div().px_6().py_2().flex().items_center().gap_2().border_t_1().border_color(theme::border())
+                div().h(px(FOOTER_H)).flex_shrink_0().px_6().flex().items_center().gap_2().border_t_1().border_color(theme::border())
                     .child(div().flex_1().min_w(px(0.)).text_xs().text_color(theme::faint()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(match &sel_entry {
                         Some(f) => format!("已选择：{}", f.name),
                         None => "双击文件夹进入，双击视频 / 音频播放，双击其他文件预览；↑↓ 选择 · 回车打开 · 空格预览 · ⌫ 上一级；可从 Finder 拖入文件上传".into(),
@@ -2316,6 +2523,7 @@ impl SshDesk {
         let focus = focus.clone();
         div()
             .id(("file", i))
+            .w_full()
             // 拖到文件夹上：上传进该文件夹
             .when(is_dir, |d| {
                 d.drag_over::<ExternalPaths>(|st, _, _, _| st.bg(theme::accent().opacity(0.25)))
@@ -2601,6 +2809,14 @@ impl SshDesk {
                                 )
                             }),
                     ))
+                    .when(mode == RightMode::Terminal, |d| d.child(
+                        div().id("term-font-btn").mb_1().w(px(26.)).h(px(24.)).flex_shrink_0().flex().items_center().justify_center()
+                            .rounded_md().text_xs().cursor_pointer()
+                            .when(self.term_settings, |d| d.bg(theme::selected()).text_color(theme::text()))
+                            .when(!self.term_settings, |d| d.text_color(theme::faint()).hover(|s| s.bg(theme::hover()).text_color(theme::text())))
+                            .child("Aa")
+                            .on_click(cx.listener(|this, _, _, cx| { this.term_settings = !this.term_settings; cx.notify(); })),
+                    ))
                     .child(div().id("hide-right").mb_1().w(px(24.)).h(px(24.)).flex().items_center().justify_center()
                         .rounded_md().text_sm().text_color(theme::faint()).cursor_pointer()
                         .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
@@ -2619,7 +2835,7 @@ impl SshDesk {
                 (_, None) => div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint())
                     .child(if mode == RightMode::Disk { "选择服务器后在这里查看磁盘占用" } else { "选择服务器后在这里打开 SSH 终端" }),
                 })
-                .with_animation(gpui::ElementId::Name(key.into()), Animation::new(anim::FADE).with_easing(anim::ease_out), |d, t| d.opacity(t))
+                .with_animation(gpui::ElementId::Name(key.into()), Animation::new(anim::fade()).with_easing(anim::ease_out), |d, t| d.opacity(t))
             })
     }
 
@@ -2647,7 +2863,7 @@ impl SshDesk {
                     .when(m == RightMode::Preview && following && !active, |d| d.child(div().size(px(5.)).rounded_full().bg(theme::ok())))
                     .when(m == RightMode::Video && playing && !active, |d| d.child(div().size(px(5.)).rounded_full().bg(theme::accent())))
                     .when(m == RightMode::Transfer && active_transfers > 0, |d| {
-                        d.child(div().px_1().rounded_full().bg(theme::accent()).text_color(theme::bg()).text_size(px(9.)).child(active_transfers.to_string()))
+                        d.child(div().px_1().rounded_full().bg(theme::accent()).text_color(theme::on_accent()).text_size(px(9.)).child(active_transfers.to_string()))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| this.set_right_mode(m, window, cx)))
             }))
@@ -2825,7 +3041,7 @@ impl SshDesk {
                     .text_xs().text_color(if n.is_error { theme::bad() } else { theme::text() })
                     .shadow_lg()
                     .child(n.text.clone())
-                    .with_animation(("notice", id), Animation::new(anim::PANEL).with_easing(anim::ease_out), move |d, t| {
+                    .with_animation(("notice", id), Animation::new(anim::panel()).with_easing(anim::ease_out), move |d, t| {
                         d.opacity(t.min(out)).top(px(10. * (1. - t) + 6. * (1. - out)))
                     }),
             )
@@ -2847,7 +3063,7 @@ impl SshDesk {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(gpui::black().opacity(0.45))
+            .bg(theme::backdrop())
             .flex()
             .items_center()
             .justify_center()
@@ -2877,28 +3093,19 @@ impl SshDesk {
                     .child(
                         div().flex().justify_end().gap_2()
                             .child(button("dlg-cancel", "取消", true).on_click(cx.listener(|this, _, w, cx| this.close_dialog(w, cx))))
-                            .child(button("dlg-ok", ok, true).bg(theme::accent()).border_color(theme::accent()).text_color(theme::bg())
+                            .child(button("dlg-ok", ok, true).bg(theme::accent()).border_color(theme::accent()).text_color(theme::on_accent())
                                 .on_click(cx.listener(|this, _, w, cx| this.submit_dialog(w, cx)))),
                     )
                     // 对话框从稍低的位置浮上来
                     .relative()
-                    .with_animation(("dialog-card", seq), Animation::new(anim::PANEL).with_easing(anim::ease_out), |d, t| d.top(px(14. * (1. - t)))),
+                    .with_animation(("dialog-card", seq), Animation::new(anim::panel()).with_easing(anim::ease_out), |d, t| d.top(px(14. * (1. - t)))),
             )
-            .with_animation(("dialog-fade", seq), Animation::new(anim::FADE).with_easing(anim::ease_out), |d, t| d.opacity(t))
+            .with_animation(("dialog-fade", seq), Animation::new(anim::fade()).with_easing(anim::ease_out), |d, t| d.opacity(t))
     }
 }
 
 impl Render for SshDesk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let center = self.render_center(window, cx);
-        // 切换页面或服务器时内容淡入、轻微上浮
-        let page = gpui::ElementId::Name(format!("page-{}-{}", self.current.as_deref().unwrap_or(""), self.tab.key()).into());
-        let center = div()
-            .relative()
-            .size_full()
-            .child(center)
-            .with_animation(page, Animation::new(anim::FADE).with_easing(anim::ease_out), |d, t| d.opacity(t).top(px(6. * (1. - t))));
-
         // 侧栏展开 / 收起
         self.left_t.set(if self.show_left { 1.0 } else { 0.0 });
         self.right_t.set(if self.show_right { 1.0 } else { 0.0 });
@@ -2907,6 +3114,16 @@ impl Render for SshDesk {
         }
         let lt = self.left_t.value();
         let rt = self.right_t.value();
+        self.center_w = f32::from(window.viewport_size().width) - LEFT_W * lt - self.right_w * rt;
+        let center = self.render_center(window, cx);
+        // 切换页面或服务器时内容淡入、轻微上浮
+        let page = gpui::ElementId::Name(format!("page-{}-{}", self.current.as_deref().unwrap_or(""), self.tab.key()).into());
+        let center = div()
+            .relative()
+            .size_full()
+            .child(center)
+            .with_animation(page, Animation::new(anim::fade()).with_easing(anim::ease_out), |d, t| d.opacity(t).top(px(6. * (1. - t))));
+
         let left = (lt > 0.001).then(|| {
             if lt >= 1.0 {
                 self.render_left(cx).into_any_element()
@@ -2929,6 +3146,7 @@ impl Render for SshDesk {
         });
         let notice = self.render_notice(cx);
         let dialog = self.dialog.as_ref().map(|dlg| self.render_dialog(dlg, cx).into_any_element());
+        let term_settings = (self.term_settings && self.show_right).then(|| self.render_term_settings(cx).into_any_element());
         if anim::frame_needed() {
             window.request_animation_frame();
         }
@@ -2951,6 +3169,14 @@ impl Render for SshDesk {
             .on_action(cx.listener(|this, _: &ShowVideo, window, cx| this.set_right_mode(RightMode::Video, window, cx)))
             .on_action(cx.listener(|this, _: &ShowTransfers, window, cx| this.set_right_mode(RightMode::Transfer, window, cx)))
             .on_action(cx.listener(|this, _: &ShowPreview, window, cx| this.set_right_mode(RightMode::Preview, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| this.toggle_theme(cx)))
+            .on_action(cx.listener(|this, _: &TermSettings, window, cx| {
+                this.term_settings = !this.term_settings;
+                if this.term_settings {
+                    this.set_right_mode(RightMode::Terminal, window, cx);
+                }
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &FileUp, _, cx| this.move_file_selection(-1, cx)))
             .on_action(cx.listener(|this, _: &FileDown, _, cx| this.move_file_selection(1, cx)))
             .on_action(cx.listener(|this, _: &FileOpen, window, cx| {
@@ -3005,6 +3231,7 @@ impl Render for SshDesk {
                     .child(div().flex_1().min_h(px(0.)).relative().child(center).children(notice)),
             )
             .children(right)
+            .children(term_settings)
             .children(dialog)
     }
 }
@@ -3080,6 +3307,8 @@ fn main() {
             KeyBinding::new("cmd-alt-3", ShowVideo, None),
             KeyBinding::new("cmd-alt-4", ShowTransfers, None),
             KeyBinding::new("cmd-alt-5", ShowPreview, None),
+            KeyBinding::new("cmd-shift-t", ToggleTheme, None),
+            KeyBinding::new("cmd-,", TermSettings, None),
             KeyBinding::new("up", FileUp, Some("FileList")),
             KeyBinding::new("down", FileDown, Some("FileList")),
             KeyBinding::new("enter", FileOpen, Some("FileList")),
@@ -3100,7 +3329,7 @@ fn main() {
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus(vec![
-            Menu { name: "SSH Desk".into(), items: vec![MenuItem::action("退出", Quit)] },
+            Menu { name: "Lithium".into(), items: vec![MenuItem::action("退出 Lithium", Quit)] },
             Menu {
                 name: "显示".into(),
                 items: vec![
@@ -3119,6 +3348,9 @@ fn main() {
                     MenuItem::action("右侧栏：播放器", ShowVideo),
                     MenuItem::action("右侧栏：传输", ShowTransfers),
                     MenuItem::action("右侧栏：预览", ShowPreview),
+                    MenuItem::separator(),
+                    MenuItem::action("切换深色 / 浅色主题", ToggleTheme),
+                    MenuItem::action("终端外观（字体 / 字号 / 行距）", TermSettings),
                 ],
             },
         ]);
@@ -3127,7 +3359,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("SSH Desk".into()),
+                    title: Some("Lithium".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(14.), px(13.))),
                 }),
@@ -3142,19 +3374,47 @@ fn main() {
                     let mut it = args.iter();
                     let mut host = None;
                     let mut play = None;
+                    // 调试用：直接打开到某个状态，方便截图检查界面
+                    let (mut right, mut cd, mut select, mut dialog, mut notice) = (None, None, None, None, None);
+                    let mut demo: Option<f32> = None;
+                    let mut term_cmd: Option<String> = None;
+                    let mut term_hover: Option<String> = None;
+                    let mut open_path: Option<String> = None;
+                    let next = |it: &mut std::slice::Iter<String>| it.next().cloned();
                     while let Some(a) = it.next() {
-                        if a == "--tab" {
-                            app.tab = Tab::from_key(it.next().map(|s| s.as_str()).unwrap_or(""));
-                        } else if a == "--play" {
-                            play = it.next().cloned();
-                        } else {
-                            host = Some(a.clone());
+                        match a.as_str() {
+                            "--tab" => app.tab = Tab::from_key(next(&mut it).as_deref().unwrap_or("")),
+                            "--play" => play = next(&mut it),
+                            "--right" => right = next(&mut it),
+                            "--cd" => cd = next(&mut it),
+                            "--select" => select = next(&mut it),
+                            "--dialog" => dialog = next(&mut it),
+                            "--notice" => notice = next(&mut it),
+                            "--hide-left" => app.show_left = false,
+                            "--hide-right" => app.show_right = false,
+                            "--theme" => {
+                                theme::set(&next(&mut it).unwrap_or_default());
+                            }
+                            "--demo" => demo = next(&mut it).and_then(|v| v.parse().ok()),
+                            "--term-cmd" => term_cmd = next(&mut it),
+                            "--term-hover" => term_hover = next(&mut it),
+                            "--open-path" => open_path = next(&mut it),
+                            _ => host = Some(a.clone()),
                         }
                     }
                     // 没有指定主机时，恢复上次打开的服务器
                     let host = host.or_else(|| app.saved.host.clone().filter(|h| app.hosts.contains(h)));
                     if let Some(h) = host {
+                        // 指定了目录时先不进「文件」页，避免和默认目录的读取互相覆盖
+                        let tab = app.tab;
+                        if cd.is_some() {
+                            app.tab = Tab::Overview;
+                        }
                         app.select_host(h.clone(), window, cx);
+                        if let Some(dir) = cd {
+                            app.tab = tab;
+                            app.load_dir_select(dir, select, cx);
+                        }
                         // --play 远程路径：启动后直接在右侧播放（调试用）
                         if let Some(p) = play {
                             let size = remote::run(&h, &format!("stat -Lc %s -- {}", remote::sh_quote(&p)))
@@ -3163,6 +3423,60 @@ fn main() {
                                 .unwrap_or(0);
                             app.play_remote(p, size, window, cx);
                         }
+                    }
+                    if let Some(m) = right {
+                        app.set_right_mode(RightMode::from_key(&m), window, cx);
+                    }
+                    match dialog.as_deref() {
+                        Some("forward") => app.open_dialog(DialogKind::Forward, window, cx),
+                        Some("mkdir") => app.open_dialog(DialogKind::NewFolder, window, cx),
+                        Some("termfont") => app.term_settings = true,
+                        _ => {}
+                    }
+                    if let Some(n) = notice {
+                        app.notify_user(n, false);
+                    }
+                    // --open-path 远程路径：和终端里 ⌘+点击 file:// 链接的效果一样
+                    if let Some(p) = open_path {
+                        app.open_remote_path(p, cx);
+                    }
+                    // --term-cmd 命令：启动 6 秒后在右侧终端执行，用来检查终端渲染
+                    if let Some(cmd) = term_cmd {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(6)).await;
+                            this.update(cx, |app, cx| {
+                                if let Some(s) = app.session() {
+                                    s.terminal().clone().update(cx, |t, cx| t.send_line(&cmd, cx));
+                                }
+                            })
+                            .ok();
+                            // --term-hover 行,列：再过 2 秒模拟按住 ⌘ 悬停在该位置，检查链接高亮
+                            let Some((r, c)) = term_hover.as_deref().and_then(|v| v.split_once(',')) else { return };
+                            let (r, c) = (r.parse().unwrap_or(0), c.parse().unwrap_or(0));
+                            cx.background_executor().timer(Duration::from_secs(2)).await;
+                            this.update(cx, |app, cx| {
+                                if let Some(s) = app.session() {
+                                    s.terminal().clone().update(cx, |t, cx| t.debug_hover(r, c, cx));
+                                }
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    }
+                    // --demo 秒数：到时间后同时收起两侧栏、切到进程页并弹出提示，用来检查动画
+                    if let Some(secs) = demo {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs_f32(secs)).await;
+                            this.update(cx, |app, cx| {
+                                app.show_left = !app.show_left;
+                                app.show_right = !app.show_right;
+                                app.set_tab(Tab::Processes, cx);
+                                app.notify_user("动画演示", false);
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                        .detach();
                     }
                     app
                 })
