@@ -9,7 +9,7 @@ use gpui::{
     UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
 
-use crate::theme;
+use crate::theme::{self, Shape};
 
 actions!(
     text_input,
@@ -537,7 +537,7 @@ impl Render for TextInput {
             .w_full()
             .h(px(26.))
             .px_2()
-            .rounded_md()
+            .corner_md()
             .bg(theme::term_bg())
             .border_1()
             .border_color(if focused { theme::accent() } else { theme::border() })

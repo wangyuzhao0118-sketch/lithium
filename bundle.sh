@@ -12,6 +12,12 @@ if [ -f assets/AppIcon.icns ]; then
   cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
   ICON="<key>CFBundleIconFile</key><string>AppIcon</string>"
 fi
+# 内置字体编译进了程序，许可证（SIL OFL）随 App 一起分发
+for d in assets/fonts/*/; do
+  name=$(basename "$d")
+  mkdir -p "$APP/Contents/Resources/FontLicenses/$name"
+  cp "$d"/LICENSE* "$d"/OFL* "$APP/Contents/Resources/FontLicenses/$name/" 2>/dev/null || true
+done
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

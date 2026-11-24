@@ -32,6 +32,7 @@ use preview::{PreviewEvent, PreviewView};
 use transfer::{TransferDone, Transfers};
 use remote::{FileEntry, Proc, Service, fmt_bytes, fmt_duration, fmt_time};
 use terminal::{TerminalEvent, TerminalView};
+use theme::Shape;
 
 actions!(sshdesk, [Quit, ToggleLeft, ToggleRight, Refresh, NewTerminal, CloseTerminal, NextTerminal, PrevTerminal, FocusSearch, ShowTerminal, ShowDisk, ShowVideo, ShowTransfers, ShowPreview, ToggleTheme, TermSettings]);
 actions!(files, [FileUp, FileDown, FileOpen, FileParent, FilePreview]);
@@ -41,6 +42,9 @@ const TOPBAR_H: f32 = 40.0;
 const FOOTER_H: f32 = 46.0;
 const HIST: usize = 60;
 const LEFT_W: f32 = 232.0;
+/// 定时刷新（概览、进程、容器、磁盘面板）最多等这么久，超时就结束 ssh 并报错，下一轮照常刷新。
+/// 服务器上 df、nvidia-smi 自己有 5～10 秒的时限（见 remote::PRELUDE），这里是最后的兜底
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -441,7 +445,7 @@ impl SshDesk {
 
     /// 切到下一个主题，所有窗口和终端立即重绘
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        let p = theme::next();
+        let p = theme::toggle();
         self.notify_user(format!("已切换到{}主题", p.name), false);
         self.save_state();
         cx.refresh_windows();
@@ -490,12 +494,23 @@ impl SshDesk {
     // ---------------------------------------------------------------- 远程调用
 
     fn run(&mut self, privileged: bool, cmd: String, cx: &mut Context<Self>, done: Done) {
+        self.run_with(privileged, cmd, None, cx, done);
+    }
+
+    /// 定时刷新用：最多等 REFRESH_TIMEOUT。否则服务器上一条卡住的命令会让刷新永远停在「进行中」
+    fn run_limited(&mut self, cmd: String, cx: &mut Context<Self>, done: Done) {
+        self.run_with(false, cmd, Some(REFRESH_TIMEOUT), cx, done);
+    }
+
+    fn run_with(&mut self, privileged: bool, cmd: String, limit: Option<Duration>, cx: &mut Context<Self>, done: Done) {
         let Some(host) = self.current.clone() else { return };
         cx.spawn(async move |this, cx| {
             let h = host.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { if privileged { remote::run_privileged(&h, &cmd) } else { remote::run(&h, &cmd) } })
+                .spawn(async move {
+                    if privileged { remote::run_privileged(&h, &cmd) } else { remote::run_within(&h, &cmd, limit) }
+                })
                 .await;
             this.update(cx, |app, cx| {
                 done(app, &host, res, cx);
@@ -508,7 +523,7 @@ impl SshDesk {
 
     fn select_host(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
         if !self.sessions.contains_key(&host) {
-            let terminal = self.make_terminal(&host, cx);
+            let terminal = self.make_terminal(&host, None, cx);
             self.sessions.insert(
                 host.clone(),
                 Session {
@@ -562,10 +577,16 @@ impl SshDesk {
 
     // ---------------------------------------------------------------- 终端标签
 
-    fn make_terminal(&mut self, host: &str, cx: &mut Context<Self>) -> Entity<TerminalView> {
+    /// `run` 不为 None 时，新标签连上后直接执行这条命令（会话结束后按 Enter 重连时不再执行）
+    fn make_terminal(&mut self, host: &str, run: Option<&str>, cx: &mut Context<Self>) -> Entity<TerminalView> {
         let mut args = remote::mux_args();
         args.push(host.to_string());
-        let terminal = cx.new(|cx| TerminalView::new("ssh", args, cx));
+        let first = run.map(|cmd| {
+            let mut a = remote::mux_args();
+            a.extend(["-t".to_string(), host.to_string(), "--".to_string(), remote::tab_command(cmd)]);
+            a
+        });
+        let terminal = cx.new(|cx| TerminalView::new("ssh", args, first, cx));
         // 标题变化或会话结束时刷新标签栏；终端里 ⌘+点击服务器上的文件链接时在「文件」页打开
         cx.subscribe(&terminal, |this, _, ev: &TerminalEvent, cx| {
             if let TerminalEvent::OpenPath(p) = ev {
@@ -604,6 +625,13 @@ impl SshDesk {
 
     // ---------------------------------------------------------------- 终端外观
 
+    fn set_theme(&mut self, key: &str, cx: &mut Context<Self>) {
+        if theme::set(key) {
+            self.save_state();
+            cx.refresh_windows();
+        }
+    }
+
     fn set_term_font(&mut self, change: impl FnOnce(), cx: &mut Context<Self>) {
         change();
         self.save_state();
@@ -616,9 +644,10 @@ impl SshDesk {
         let line = termfont::line_factor();
         let families = termfont::monospace_families();
         let fallbacks = termfont::fallbacks().join(" → ");
+        let cur_theme = theme::current().key;
         let label = |t: &'static str| div().text_xs().text_color(theme::faint()).child(t);
         let seg = |id: gpui::ElementId, text: SharedString, active: bool| {
-            div().id(id).px_2p5().py(px(3.)).rounded_sm().text_xs().cursor_pointer()
+            div().id(id).px_2p5().py(px(3.)).corner_sm().text_xs().cursor_pointer()
                 .when(active, |d| d.bg(theme::selected()).text_color(theme::text()))
                 .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.text_color(theme::text())))
                 .child(text)
@@ -633,36 +662,64 @@ impl SshDesk {
                 this.focus_terminal(w, cx);
                 cx.notify();
             }))
-            .child(
+            // 外层占满顶栏以下的高度，面板内容太多时在面板里滚动，不会超出窗口
+            .child(div().absolute().top(px(TOPBAR_H + 6.)).bottom(px(10.)).right(px(10.)).w(px(330.)).flex().flex_col().child(
                 div()
                     .id("term-settings")
-                    .absolute()
-                    .top(px(TOPBAR_H + 6.))
-                    .right(px(10.))
-                    .w(px(300.))
-                    .p_4()
-                    .rounded_xl()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .corner_xl()
                     .bg(theme::card())
                     .border_1()
                     .border_color(theme::border())
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                    .drop_shadow_lg()
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("终端外观"))
-                    .child(label("字体"))
+                    .child(div().p_4().flex().flex_col().gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("外观"))
+                    .child(label("主题"))
                     .child(
-                        div().id("term-font-list").max_h(px(190.)).overflow_y_scroll().rounded_md().border_1().border_color(theme::border()).p_1()
+                        // 每行两个
+                        div().flex().flex_col().gap_1().children(theme::THEMES.chunks(2).enumerate().map(|(r, row)| {
+                        div().flex().gap_1()
+                            .children(row.iter().enumerate().map(|(j, p)| {
+                                let i = r * 2 + j;
+                                let active = p.key == cur_theme;
+                                let key = p.key;
+                                // 色块：用该主题自己的底色、文字色、强调色和几种终端色
+                                div().id(("theme", i)).flex_1().min_w(px(0.)).p(px(2.)).corner_lg().cursor_pointer()
+                                    .border_2()
+                                    .border_color(if active { theme::accent() } else { gpui::transparent_black() })
+                                    .when(!active, |d| d.hover(|s| s.border_color(theme::border())))
+                                    .child(
+                                        div().px_2().py_1().corner_md().bg(theme::c(p.bg)).border_1().border_color(theme::c(p.border))
+                                            .flex().flex_col().gap_1()
+                                            .child(div().flex().items_center().gap_1()
+                                                .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                                    .text_xs().text_color(theme::c(p.text)).child(p.name))
+                                                .when(active, |d| d.child(div().text_xs().text_color(theme::c(p.accent)).child("✓"))))
+                                            .child(div().flex().gap(px(3.))
+                                                .child(div().w(px(14.)).h(px(6.)).corner_sm().bg(theme::c(p.accent)))
+                                                .children([1usize, 2, 3, 4, 5, 6].map(|k| div().size(px(6.)).corner_full().bg(theme::c(p.ansi[k]))))),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| this.set_theme(key, cx)))
+                            }))
+                        })),
+                    )
+                    .child(div().mt_1().text_xs().text_color(theme::faint()).child("⌘⇧T 或顶栏 ☀ / ☾ 在同系列的深 / 浅版本间切换"))
+                    .child(div().my_1().h(px(1.)).bg(theme::border()))
+                    .child(label("终端字体"))
+                    .child(
+                        div().id("term-font-list").max_h(px(190.)).overflow_y_scroll().corner_md().border_1().border_color(theme::border()).p_1()
                             .children(families.into_iter().enumerate().map(|(i, name)| {
                                 let active = name.as_str() == current.as_ref();
                                 let n = name.clone();
-                                div().id(("term-font", i)).px_2().py_1().rounded_sm().flex().items_center().gap_2().cursor_pointer()
+                                div().id(("term-font", i)).px_2().py_1().corner_sm().flex().items_center().gap_2().cursor_pointer()
                                     .when(active, |d| d.bg(theme::selected()))
                                     .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
                                     .child(div().w(px(12.)).text_xs().text_color(theme::accent()).child(if active { "✓" } else { "" }))
                                     .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
-                                        .font_family(name.clone()).text_sm().child(name))
+                                        .font_family(name.clone()).text_sm().child(name.clone()))
+                                    .when(termfont::is_bundled(&name), |d| d.child(div().text_size(px(10.)).text_color(theme::faint()).child("内置")))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let n = n.clone();
                                         this.set_term_font(move || termfont::set_family(&n), cx);
@@ -684,7 +741,7 @@ impl SshDesk {
                     .child(
                         div().flex().items_center().justify_between()
                             .child(label("行距"))
-                            .child(div().flex().p(px(2.)).gap(px(2.)).rounded_md().bg(theme::sidebar()).border_1().border_color(theme::border())
+                            .child(div().flex().p(px(2.)).gap(px(2.)).corner_md().bg(theme::sidebar()).border_1().border_color(theme::border())
                                 .children(termfont::LINE_PRESETS.iter().enumerate().map(|(i, (name, v))| {
                                     let v = *v;
                                     seg(("term-line", i).into(), (*name).into(), (line - v).abs() < 0.01)
@@ -700,9 +757,9 @@ impl SshDesk {
                                 termfont::set_line_factor(termfont::DEFAULT_LINE);
                             }, cx);
                         }))),
-                    )
+                    ))
                     .with_animation("term-settings-in", Animation::new(anim::fade()).with_easing(anim::ease_out), |d, t| d.opacity(t)),
-            )
+            ))
     }
 
     fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -713,8 +770,13 @@ impl SshDesk {
     }
 
     fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_terminal(None, window, cx);
+    }
+
+    /// 新建终端标签；`run` 不为 None 时连上后直接执行这条命令
+    fn open_terminal(&mut self, run: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.current.clone() else { return };
-        let t = self.make_terminal(&host, cx);
+        let t = self.make_terminal(&host, run, cx);
         if let Some(s) = self.sessions.get_mut(&host) {
             s.terminals.push(t);
             s.active_term = s.terminals.len() - 1;
@@ -795,7 +857,7 @@ impl SshDesk {
             _ => return,
         };
         s.busy = true;
-        self.run(false, cmd, cx, Box::new(move |app, host, res, cx| {
+        self.run_limited(cmd, cx, Box::new(move |app, host, res, cx| {
             let Some(s) = app.sessions.get_mut(host) else { return };
             s.busy = false;
             match res {
@@ -874,8 +936,7 @@ impl SshDesk {
         if !remote::valid_unit(&unit) {
             return;
         }
-        let cmd = format!("journalctl -u {unit} -n 200 --no-pager -o short-iso");
-        self.run(true, cmd, cx, Box::new(move |app, host, res, _| {
+        self.run(true, remote::journal_cmd(&unit), cx, Box::new(move |app, host, res, _| {
             if let Some(s) = app.sessions.get_mut(host) {
                 if s.sel_unit.as_deref() == Some(&unit) {
                     s.svc_logs = Some(res.unwrap_or_else(|e| e));
@@ -892,7 +953,7 @@ impl SshDesk {
         let go = move |app: &mut SshDesk, cx: &mut Context<SshDesk>| {
             app.notify_user(format!("正在执行 {action} {unit}…"), false);
             let u = unit.clone();
-            app.run(true, format!("systemctl {action} {unit}"), cx, Box::new(move |app, _, res, cx| {
+            app.run(true, remote::systemctl_cmd(action, &unit), cx, Box::new(move |app, _, res, cx| {
                 match res {
                     Ok(_) => app.notify_user(format!("{u}：{action} 完成"), false),
                     Err(e) => app.notify_user(format!("{u}：{e}"), true),
@@ -1308,6 +1369,19 @@ impl SshDesk {
     fn send_to_terminal(&mut self, line: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.session() else { return };
         let term = s.terminal().clone();
+        let (fullscreen, exited) = {
+            let t = term.read(cx);
+            (t.in_fullscreen_app(), t.exited)
+        };
+        if fullscreen || exited {
+            // 终端里开着 vim、htop 这类全屏程序时，敲进去的字符会被当成按键命令（vim 里会改动文件）；
+            // 会话已结束时也收不到。改在新标签里执行
+            self.open_terminal(Some(&line), window, cx);
+            if fullscreen {
+                self.notify_user("终端里正在运行全屏程序，已在新标签中执行", false);
+            }
+            return;
+        }
         self.show_right = true;
         self.right_mode = RightMode::Terminal;
         term.update(cx, |t, cx| t.send_line(&line, cx));
@@ -1417,7 +1491,7 @@ impl SshDesk {
             return;
         }
         s.disk_busy = true;
-        self.run(false, remote::disk_panel_cmd(&cwd), cx, Box::new(move |app, host, res, _| {
+        self.run_limited(remote::disk_panel_cmd(&cwd), cx, Box::new(move |app, host, res, _| {
             let Some(s) = app.sessions.get_mut(host) else { return };
             s.disk_busy = false;
             s.disk_at = Some((Instant::now(), cwd));
@@ -1537,15 +1611,25 @@ fn label(text: impl Into<SharedString>) -> gpui::Div {
 }
 
 fn button(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>, enabled: bool) -> Stateful<gpui::Div> {
+    let text: SharedString = text.into();
+    if theme::tty() {
+        // 「终端」风格：写成 [ 确定 ]，悬停时反色，像终端里的对话框按钮
+        let d = div().id(id).px_0p5().py_1().text_xs().child(format!("[ {text} ]"));
+        return if enabled {
+            d.text_color(theme::text()).cursor_pointer().hover(|s| s.bg(theme::accent()).text_color(theme::on_accent()))
+        } else {
+            d.text_color(theme::faint())
+        };
+    }
     let d = div()
         .id(id)
         .px_2p5()
         .py_1()
-        .rounded_md()
+        .corner_md()
         .border_1()
         .border_color(theme::border())
         .text_xs()
-        .child(text.into());
+        .child(text);
     if enabled {
         d.text_color(theme::text()).cursor_pointer().hover(|s| s.bg(theme::hover()))
     } else {
@@ -1555,13 +1639,16 @@ fn button(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>, enabled
 
 /// 进度条；`key` 相同的进度条在数值变化时平滑过渡
 fn bar(key: &str, pct_v: f32, color: Hsla) -> gpui::Div {
-    let pct_v = anim::smooth(key, pct_v.clamp(0.0, 100.0));
+    let frac = anim::smooth(key, pct_v.clamp(0.0, 100.0)) / 100.0;
+    if theme::tty() {
+        return theme::meter(frac, color);
+    }
     div()
         .h(px(5.))
         .w_full()
-        .rounded_full()
+        .corner_full()
         .bg(theme::track())
-        .child(div().h_full().rounded_full().bg(color).w(gpui::relative((pct_v / 100.0).clamp(0.0, 1.0))))
+        .child(div().h_full().corner_full().bg(color).w(gpui::relative(frac.clamp(0.0, 1.0))))
 }
 
 fn history(values: &VecDeque<f32>, color: Hsla) -> gpui::Div {
@@ -1574,7 +1661,7 @@ fn history(values: &VecDeque<f32>, color: Hsla) -> gpui::Div {
         .gap(px(2.))
         .children((0..pad).map(|_| div().flex_1().h(px(1.)).bg(theme::track())))
         .children(values.iter().map(move |v| {
-            div().flex_1().rounded_t(px(1.)).bg(color.opacity(0.75)).h(gpui::relative((v / 100.0).clamp(0.02, 1.0)))
+            div().flex_1().corner_t(px(1.)).bg(color.opacity(0.75)).h(gpui::relative((v / 100.0).clamp(0.02, 1.0)))
         }))
 }
 
@@ -1585,11 +1672,11 @@ fn scaled(values: &VecDeque<f32>, max: f32) -> VecDeque<f32> {
 }
 
 fn card() -> gpui::Div {
-    div().p_4().rounded_lg().bg(theme::card()).border_1().border_color(theme::border()).flex().flex_col()
+    div().p_4().corner_lg().bg(theme::card()).border_1().border_color(theme::border()).flex().flex_col()
 }
 
 fn mono() -> gpui::Div {
-    div().font_family("Menlo").text_xs()
+    div().font_family(theme::mono_font()).text_xs()
 }
 
 fn cell(w: f32) -> gpui::Div {
@@ -1653,7 +1740,7 @@ impl SshDesk {
                             .px_2()
                             .py(px(6.))
                             .mb(px(1.))
-                            .rounded_md()
+                            .corner_md()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -1662,7 +1749,7 @@ impl SshDesk {
                             .text_color(if active { theme::text() } else { theme::muted() })
                             .when(active, |d| d.bg(theme::selected()))
                             .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
-                            .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(status.unwrap_or(theme::track())))
+                            .child(div().size(px(7.)).corner_full().flex_shrink_0().bg(status.unwrap_or(theme::track())))
                             .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(h.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| this.select_host(host.clone(), window, cx)))
                     })),
@@ -1678,7 +1765,7 @@ impl SshDesk {
                                 .px_2()
                                 .py(px(6.))
                                 .mb(px(1.))
-                                .rounded_md()
+                                .corner_md()
                                 .flex()
                                 .gap_2()
                                 .cursor_pointer()
@@ -1698,7 +1785,7 @@ impl SshDesk {
                         .id("edit-config")
                         .px_2()
                         .py(px(6.))
-                        .rounded_md()
+                        .corner_md()
                         .text_xs()
                         .text_color(theme::muted())
                         .cursor_pointer()
@@ -1754,11 +1841,11 @@ impl SshDesk {
             .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).text_color(theme::text()).child(title))
             .when_some(status, |d, (text, color)| {
                 d.child(div().flex().items_center().gap_1p5().text_xs().text_color(theme::muted())
-                    .child(div().size(px(6.)).rounded_full().bg(color)).child(text))
+                    .child(div().size(px(6.)).corner_full().bg(color)).child(text))
             })
             // 主题切换：深色时显示太阳（点了变浅色），浅色时显示月亮
             .child(
-                div().id("toggle-theme").w(px(22.)).h(px(22.)).flex().items_center().justify_center().rounded_md()
+                div().id("toggle-theme").w(px(22.)).h(px(22.)).flex().items_center().justify_center().corner_md()
                     .text_sm().text_color(theme::faint()).cursor_pointer()
                     .hover(|s| s.text_color(theme::text()).bg(theme::hover()))
                     .child(if theme::current().is_dark { "☀" } else { "☾" })
@@ -1897,7 +1984,7 @@ impl SshDesk {
                                 .text_color(if t >= 85.0 { theme::bad() } else if t >= 75.0 { theme::warn() } else { theme::muted() })
                                 .child(format!("{t:.0}°C")))))
                         .child(div().mt_2().child(bar(&format!("gpu{}", g.index), util, theme::level(util))))
-                        .child(div().mt_1p5().child(bar(&format!("gpumem{}", g.index), mem_pct, theme::level(mem_pct)).h(px(3.))))
+                        .child(div().mt_1p5().child(bar(&format!("gpumem{}", g.index), mem_pct, theme::level(mem_pct)).when(!theme::tty(), |b| b.h(px(3.)))))
                         .child(sub(info.join(" · ")))
                         .child(history(hist, theme::warn()))
                         .when(!procs.is_empty(), |d| {
@@ -1907,11 +1994,11 @@ impl SshDesk {
                                     // 能在进程列表里找到的话显示完整命令行
                                     let args = s.procs.iter().find(|x| x.pid == p.pid).map(|x| x.args.clone()).unwrap_or_default();
                                     div().flex().gap_3().text_xs()
-                                        .child(cell(70.).font_family("Menlo").text_color(theme::muted()).child(p.pid.to_string()))
+                                        .child(cell(70.).font_family(theme::mono_font()).text_color(theme::muted()).child(p.pid.to_string()))
                                         .child(cell(120.).text_color(theme::text()).child(p.name.clone()))
                                         .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
-                                            .font_family("Menlo").text_color(theme::faint()).child(args))
-                                        .child(div().flex_shrink_0().font_family("Menlo").text_color(theme::text()).child(fmt_bytes(p.mem as f64)))
+                                            .font_family(theme::mono_font()).text_color(theme::faint()).child(args))
+                                        .child(div().flex_shrink_0().font_family(theme::mono_font()).text_color(theme::text()).child(fmt_bytes(p.mem as f64)))
                                 })))
                         })
                 })))
@@ -2037,19 +2124,19 @@ impl SshDesk {
             .items_center()
             .gap_3()
             .text_xs()
-            .rounded_md()
+            .corner_md()
             .cursor_pointer()
             .text_color(theme::text())
             .when(active, |d| d.bg(theme::selected()))
             .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
-            .child(cell(64.).font_family("Menlo").text_color(theme::muted()).child(pid.to_string()))
+            .child(cell(64.).font_family(theme::mono_font()).text_color(theme::muted()).child(pid.to_string()))
             .child(cell(150.).child(p.name))
             .when(cols.user, |d| d.child(cell(90.).text_color(theme::muted()).child(p.user)))
-            .child(cell(60.).font_family("Menlo").text_color(if p.cpu > 50.0 { theme::warn() } else { theme::text() }).child(format!("{:.1}", p.cpu)))
-            .child(cell(60.).font_family("Menlo").child(format!("{:.1}", p.mem)))
-            .when(cols.rss, |d| d.child(cell(70.).font_family("Menlo").text_color(theme::muted()).child(fmt_bytes(p.rss as f64))))
-            .when(cols.etime, |d| d.child(cell(90.).font_family("Menlo").text_color(theme::muted()).child(p.etime)))
-            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family("Menlo").text_color(theme::faint()).child(p.args))
+            .child(cell(60.).font_family(theme::mono_font()).text_color(if p.cpu > 50.0 { theme::warn() } else { theme::text() }).child(format!("{:.1}", p.cpu)))
+            .child(cell(60.).font_family(theme::mono_font()).child(format!("{:.1}", p.mem)))
+            .when(cols.rss, |d| d.child(cell(70.).font_family(theme::mono_font()).text_color(theme::muted()).child(fmt_bytes(p.rss as f64))))
+            .when(cols.etime, |d| d.child(cell(90.).font_family(theme::mono_font()).text_color(theme::muted()).child(p.etime)))
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(theme::mono_font()).text_color(theme::faint()).child(p.args))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(s) = this.session_mut() {
                     s.sel_pid = if s.sel_pid == Some(pid) { None } else { Some(pid) };
@@ -2084,7 +2171,7 @@ impl SshDesk {
         let count = rows.len();
         let chip = |id: &'static str, text: &'static str, f: SvcFilter| {
             let active = filter == f;
-            div().id(id).px_2p5().py(px(3.)).rounded_full().text_xs().cursor_pointer()
+            div().id(id).px_2p5().py(px(3.)).corner_full().text_xs().cursor_pointer()
                 .text_color(if active { theme::text() } else { theme::muted() })
                 .when(active, |d| d.bg(theme::selected()))
                 .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
@@ -2132,7 +2219,7 @@ impl SshDesk {
                     div().h(px(280.)).flex_shrink_0().border_t_1().border_color(theme::border()).flex().flex_col()
                         .child(
                             div().px_6().py_2().flex().items_center().gap_2()
-                                .child(div().flex_1().font_family("Menlo").text_sm().text_color(theme::text()).child(svc.unit.clone()))
+                                .child(div().flex_1().font_family(theme::mono_font()).text_sm().text_color(theme::text()).child(svc.unit.clone()))
                                 .when(running, |d| d
                                     .child(button("a-restart", "重启", true).on_click(cx.listener(|this, _, w, cx| this.service_action("restart", w, cx))))
                                     .child(button("a-stop", "停止", true).text_color(theme::bad()).on_click(cx.listener(|this, _, w, cx| this.service_action("stop", w, cx)))))
@@ -2144,7 +2231,7 @@ impl SshDesk {
                                     .child(button("a-enable", "设为自启", true).on_click(cx.listener(|this, _, w, cx| this.service_action("enable", w, cx))))),
                         )
                         .child(
-                            div().id("svc-logs").flex_1().overflow_y_scroll().mx_6().mb_4().p_3().rounded_md().bg(theme::term_bg())
+                            div().id("svc-logs").flex_1().overflow_y_scroll().mx_6().mb_4().p_3().corner_md().bg(theme::term_bg())
                                 .child(match logs {
                                     None => mono().text_color(theme::faint()).child("正在读取日志…"),
                                     Some(text) => mono().text_color(theme::muted()).flex().flex_col()
@@ -2169,12 +2256,12 @@ impl SshDesk {
             .items_center()
             .gap_3()
             .text_xs()
-            .rounded_md()
+            .corner_md()
             .cursor_pointer()
             .when(active, |d| d.bg(theme::selected()))
             .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
-            .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(color))
-            .child(cell(240.).font_family("Menlo").text_color(theme::text()).child(x.unit))
+            .child(div().size(px(7.)).corner_full().flex_shrink_0().bg(color))
+            .child(cell(240.).font_family(theme::mono_font()).text_color(theme::text()).child(x.unit))
             .child(cell(120.).text_color(theme::muted()).child(format!("{} · {}", x.active, x.sub)))
             .child(cell(70.).text_color(theme::faint()).child(x.enabled))
             .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme::faint()).child(x.desc))
@@ -2199,7 +2286,7 @@ impl SshDesk {
                     .child(div().text_sm().text_color(theme::text()).child("当前用户没有权限访问 Docker"))
                     .child(div().text_xs().text_color(theme::muted())
                         .child("不在 docker 组里，也没有免密 sudo。可以在终端执行下面的命令把自己加入 docker 组，重新登录后生效；或者在终端里用 sudo 查看。"))
-                    .child(mono().p_2().rounded_md().bg(theme::term_bg()).text_color(theme::text()).child("sudo usermod -aG docker $USER"))
+                    .child(mono().p_2().corner_md().bg(theme::term_bg()).text_color(theme::text()).child("sudo usermod -aG docker $USER"))
                     .child(mono().text_color(theme::faint()).child(err.clone()))
                     .child(div().flex().gap_2()
                         .child(button("dk-group", "在终端中执行", true).on_click(cx.listener(|this, _, w, cx| {
@@ -2227,7 +2314,7 @@ impl SshDesk {
         let selected = self.selected_container();
         let chip = |id: &'static str, text: String, f: DockerFilter| {
             let active = filter == f;
-            div().id(id).px_2p5().py(px(3.)).rounded_full().text_xs().cursor_pointer()
+            div().id(id).px_2p5().py(px(3.)).corner_full().text_xs().cursor_pointer()
                 .text_color(if active { theme::text() } else { theme::muted() })
                 .when(active, |d| d.bg(theme::selected()))
                 .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
@@ -2284,20 +2371,20 @@ impl SshDesk {
                             .items_center()
                             .gap_3()
                             .text_xs()
-                            .rounded_md()
+                            .corner_md()
                             .cursor_pointer()
                             .when(active, |d| d.bg(theme::selected()))
                             .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
                             .child(div().w(px(170.)).flex_shrink_0().flex().items_center().gap_2()
-                                .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(state_color(&c.state)))
+                                .child(div().size(px(7.)).corner_full().flex_shrink_0().bg(state_color(&c.state)))
                                 .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme::text()).child(c.name.clone())))
-                            .child(cell(170.).font_family("Menlo").text_color(theme::muted()).child(c.image.clone()))
+                            .child(cell(170.).font_family(theme::mono_font()).text_color(theme::muted()).child(c.image.clone()))
                             .child(cell(130.).text_color(theme::muted()).child(c.status.clone()))
-                            .child(cell(60.).font_family("Menlo").text_color(if c.cpu.unwrap_or(0.0) > 50.0 { theme::warn() } else { theme::text() })
+                            .child(cell(60.).font_family(theme::mono_font()).text_color(if c.cpu.unwrap_or(0.0) > 50.0 { theme::warn() } else { theme::text() })
                                 .child(c.cpu.map(|v| format!("{v:.1}%")).unwrap_or_default()))
-                            .child(cell(70.).font_family("Menlo").text_color(theme::muted())
+                            .child(cell(70.).font_family(theme::mono_font()).text_color(theme::muted())
                                 .child(c.mem.split('/').next().unwrap_or("").trim().to_string()))
-                            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family("Menlo").text_color(theme::faint())
+                            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(theme::mono_font()).text_color(theme::faint())
                                 .child(c.ports.clone()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(s) = this.session_mut() {
@@ -2323,7 +2410,7 @@ impl SshDesk {
                         .child(
                             div().px_6().pt_2().flex().items_center().gap_2()
                                 .child(div().flex_1().min_w(px(0.)).flex().flex_col()
-                                    .child(div().font_family("Menlo").text_sm().text_color(theme::text()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(c.name.clone()))
+                                    .child(div().font_family(theme::mono_font()).text_sm().text_color(theme::text()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(c.name.clone()))
                                     .child(div().text_xs().text_color(theme::faint()).overflow_hidden().whitespace_nowrap().text_ellipsis()
                                         .child(format!("{} · {} · {}{}", c.image, c.status, &c.id[..c.id.len().min(12)],
                                             if c.mem.is_empty() { String::new() } else { format!(" · 内存 {} · 网络 {} · 磁盘 {}", c.mem, c.net, c.block) }))))
@@ -2360,7 +2447,7 @@ impl SshDesk {
                                 })),
                         )
                         .child(
-                            div().id("dk-logs-view").flex_1().overflow_y_scroll().mx_6().mb_4().p_3().rounded_md().bg(theme::term_bg())
+                            div().id("dk-logs-view").flex_1().overflow_y_scroll().mx_6().mb_4().p_3().corner_md().bg(theme::term_bg())
                                 .child(match logs {
                                     None => mono().text_color(theme::faint()).child("正在读取日志…"),
                                     Some(text) if text.trim().is_empty() => mono().text_color(theme::faint()).child("（没有日志）"),
@@ -2410,11 +2497,11 @@ impl SshDesk {
                         }
                     })))
                     .child(
-                        div().flex_1().min_w(px(0.)).overflow_hidden().flex().items_center().font_family("Menlo").text_xs()
+                        div().flex_1().min_w(px(0.)).overflow_hidden().flex().items_center().font_family(theme::mono_font()).text_xs()
                             .children(crumbs.into_iter().enumerate().map(|(i, (name, path))| {
                                 div().flex().items_center()
                                     .when(i > 1, |d| d.child(div().text_color(theme::faint()).child("/")))
-                                    .child(div().id(("crumb", i)).px_1().rounded_sm().cursor_pointer().text_color(theme::muted())
+                                    .child(div().id(("crumb", i)).px_1().corner_sm().cursor_pointer().text_color(theme::muted())
                                         .hover(|s| s.text_color(theme::text()).bg(theme::hover()))
                                         .child(name)
                                         .on_click(cx.listener(move |this, _, _, cx| this.load_dir(path.clone(), cx))))
@@ -2427,10 +2514,10 @@ impl SshDesk {
                 div().px_6().pb_2().flex().items_center().gap_2()
                     .child(div().w(px(220.)).flex_shrink_0().child(self.search.files.clone()))
                     .child(
-                        div().id("toggle-hidden").flex().items_center().gap_1p5().px_2().py_1().rounded_md().text_xs().cursor_pointer()
+                        div().id("toggle-hidden").flex().items_center().gap_1p5().px_2().py_1().corner_md().text_xs().cursor_pointer()
                             .text_color(theme::muted())
                             .hover(|s| s.bg(theme::hover()))
-                            .child(div().size(px(12.)).flex().items_center().justify_center().rounded_sm().border_1()
+                            .child(div().size(px(12.)).flex().items_center().justify_center().corner_sm().border_1()
                                 .border_color(if show_hidden { theme::accent() } else { theme::border() })
                                 .when(show_hidden, |d| d.bg(theme::accent()).text_color(theme::on_accent()).child(div().text_size(px(9.)).child("✓"))))
                             .child(format!("隐藏文件（{hidden_count}）"))
@@ -2537,7 +2624,7 @@ impl SshDesk {
             .items_center()
             .gap_3()
             .text_xs()
-            .rounded_md()
+            .corner_md()
             .cursor_pointer()
             .when(active, |d| d.bg(theme::selected()))
             .when(!active, |d| d.hover(|s| s.bg(theme::hover())))
@@ -2549,8 +2636,8 @@ impl SshDesk {
                         .text_color(if is_dir { theme::text() } else { theme::muted() })
                         .child(if is_dir { format!("{}/", f.name) } else { f.name.clone() })),
             )
-            .child(cell(80.).font_family("Menlo").text_color(theme::faint()).child(if is_dir { String::new() } else { fmt_bytes(f.size as f64) }))
-            .child(cell(90.).font_family("Menlo").text_color(theme::faint()).child(f.mode.clone()))
+            .child(cell(80.).font_family(theme::mono_font()).text_color(theme::faint()).child(if is_dir { String::new() } else { fmt_bytes(f.size as f64) }))
+            .child(cell(90.).font_family(theme::mono_font()).text_color(theme::faint()).child(f.mode.clone()))
             .child(cell(120.).text_color(theme::faint()).child(fmt_time(f.mtime)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 window.focus(&focus);
@@ -2586,16 +2673,16 @@ impl SshDesk {
                 .id(("fwd", i))
                 .px_3()
                 .py_2()
-                .rounded_md()
+                .corner_md()
                 .flex()
                 .items_center()
                 .gap_3()
                 .text_xs()
                 .hover(|st| st.bg(theme::hover()))
-                .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(dot))
+                .child(div().size(px(7.)).corner_full().flex_shrink_0().bg(dot))
                 .child(
                     div().flex_1().min_w(px(0.)).flex().flex_col().gap_0p5()
-                        .child(div().flex().items_center().gap_2().font_family("Menlo")
+                        .child(div().flex().items_center().gap_2().font_family(theme::mono_font())
                             .child(div().text_color(theme::text()).child(format!("localhost:{}", f.local)))
                             .child(div().text_color(theme::faint()).child("→"))
                             .child(div().text_color(theme::muted()).overflow_hidden().whitespace_nowrap().text_ellipsis()
@@ -2632,14 +2719,14 @@ impl SshDesk {
                         .id(("listen", i))
                         .px_3()
                         .py(px(5.))
-                        .rounded_md()
+                        .corner_md()
                         .flex()
                         .items_center()
                         .gap_3()
                         .text_xs()
                         .hover(|st| st.bg(theme::hover()))
-                        .child(cell(70.).font_family("Menlo").text_color(theme::text()).child(l.port.to_string()))
-                        .child(cell(130.).font_family("Menlo").text_color(theme::muted()).child(l.addr.clone()))
+                        .child(cell(70.).font_family(theme::mono_font()).text_color(theme::text()).child(l.port.to_string()))
+                        .child(cell(130.).font_family(theme::mono_font()).text_color(theme::muted()).child(l.addr.clone()))
                         .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
                             .text_color(if l.process.is_empty() { theme::faint() } else { theme::muted() })
                             .child(if l.process.is_empty() { "—".to_string() } else { l.process.clone() }))
@@ -2766,12 +2853,12 @@ impl SshDesk {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .rounded_t_md()
+                                    .corner_t_md()
                                     .text_xs()
                                     .cursor_pointer()
                                     .when(active, |d| d.bg(theme::selected()).text_color(theme::text()))
                                     .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.bg(theme::hover())))
-                                    .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(if exited { theme::faint() } else { theme::ok() }))
+                                    .child(div().size(px(6.)).corner_full().flex_shrink_0().bg(if exited { theme::faint() } else { theme::ok() }))
                                     .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
                                     .child(
                                         div()
@@ -2782,7 +2869,7 @@ impl SshDesk {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .rounded_sm()
+                                            .corner_sm()
                                             .text_color(theme::faint())
                                             .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
                                             .child(if multi { "×" } else { "↻" })
@@ -2802,7 +2889,7 @@ impl SshDesk {
                             .when(s.is_some(), |d| {
                                 d.child(
                                     div().id("term-new").mb_1().w(px(24.)).h(px(24.)).flex_shrink_0().flex().items_center().justify_center()
-                                        .rounded_md().text_sm().text_color(theme::faint()).cursor_pointer()
+                                        .corner_md().text_sm().text_color(theme::faint()).cursor_pointer()
                                         .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
                                         .child("+")
                                         .on_click(cx.listener(|this, _, window, cx| this.new_terminal(window, cx))),
@@ -2811,14 +2898,14 @@ impl SshDesk {
                     ))
                     .when(mode == RightMode::Terminal, |d| d.child(
                         div().id("term-font-btn").mb_1().w(px(26.)).h(px(24.)).flex_shrink_0().flex().items_center().justify_center()
-                            .rounded_md().text_xs().cursor_pointer()
+                            .corner_md().text_xs().cursor_pointer()
                             .when(self.term_settings, |d| d.bg(theme::selected()).text_color(theme::text()))
                             .when(!self.term_settings, |d| d.text_color(theme::faint()).hover(|s| s.bg(theme::hover()).text_color(theme::text())))
                             .child("Aa")
                             .on_click(cx.listener(|this, _, _, cx| { this.term_settings = !this.term_settings; cx.notify(); })),
                     ))
                     .child(div().id("hide-right").mb_1().w(px(24.)).h(px(24.)).flex().items_center().justify_center()
-                        .rounded_md().text_sm().text_color(theme::faint()).cursor_pointer()
+                        .corner_md().text_sm().text_color(theme::faint()).cursor_pointer()
                         .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
                         .child("⇥")
                         .on_click(cx.listener(|this, _, _, cx| { this.show_right = false; cx.notify(); }))),
@@ -2843,14 +2930,14 @@ impl SshDesk {
         let playing = self.video.read(cx).is_open();
         let following = self.preview.read(cx).is_following();
         let active_transfers = self.transfers.read(cx).active();
-        div().mb(px(5.)).flex_shrink_0().flex().p(px(2.)).gap(px(2.)).rounded_md().bg(theme::sidebar()).border_1().border_color(theme::border())
+        div().mb(px(5.)).flex_shrink_0().flex().p(px(2.)).gap(px(2.)).corner_md().bg(theme::sidebar()).border_1().border_color(theme::border())
             .children(RightMode::ALL.into_iter().map(|m| {
                 let active = self.right_mode == m;
                 div()
                     .id(gpui::ElementId::Name(format!("mode-{}", m.key()).into()))
                     .px_2()
                     .py(px(2.))
-                    .rounded_sm()
+                    .corner_sm()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -2860,10 +2947,10 @@ impl SshDesk {
                     .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.text_color(theme::text())))
                     .child(m.label())
                     // 后台有媒体在播放时给「播放」加个小圆点
-                    .when(m == RightMode::Preview && following && !active, |d| d.child(div().size(px(5.)).rounded_full().bg(theme::ok())))
-                    .when(m == RightMode::Video && playing && !active, |d| d.child(div().size(px(5.)).rounded_full().bg(theme::accent())))
+                    .when(m == RightMode::Preview && following && !active, |d| d.child(div().size(px(5.)).corner_full().bg(theme::ok())))
+                    .when(m == RightMode::Video && playing && !active, |d| d.child(div().size(px(5.)).corner_full().bg(theme::accent())))
                     .when(m == RightMode::Transfer && active_transfers > 0, |d| {
-                        d.child(div().px_1().rounded_full().bg(theme::accent()).text_color(theme::on_accent()).text_size(px(9.)).child(active_transfers.to_string()))
+                        d.child(div().px_1().corner_full().bg(theme::accent()).text_color(theme::on_accent()).text_size(px(9.)).child(active_transfers.to_string()))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| this.set_right_mode(m, window, cx)))
             }))
@@ -2882,11 +2969,18 @@ impl SshDesk {
                 card()
                     .child(label("当前目录所在磁盘"))
                     .child(div().mt_1().flex().items_end().gap_3()
-                        .child(div().flex_1().min_w(px(0.)).font_family("Menlo").text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme::text())
+                        .child(div().flex_1().min_w(px(0.)).font_family(theme::mono_font()).text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme::text())
                             .overflow_hidden().whitespace_nowrap().text_ellipsis().child(d.mount.clone()))
                         .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(theme::level(p)).child(format!("{p:.1}%"))))
-                    .child(div().mt_2().h(px(10.)).w_full().rounded_full().bg(theme::track())
-                        .child(div().h_full().rounded_full().bg(theme::level(p)).w(gpui::relative(anim::smooth(&format!("panel{}", d.mount), p.clamp(0.0, 100.0)) / 100.0))))
+                    .child({
+                        let frac = anim::smooth(&format!("panel{}", d.mount), p.clamp(0.0, 100.0)) / 100.0;
+                        if theme::tty() {
+                            div().mt_2().child(theme::meter(frac, theme::level(p)))
+                        } else {
+                            div().mt_2().h(px(10.)).w_full().corner_full().bg(theme::track())
+                                .child(div().h_full().corner_full().bg(theme::level(p)).w(gpui::relative(frac)))
+                        }
+                    })
                     .child(div().mt_2().flex().gap_4().text_xs()
                         .child(div().text_color(theme::text()).child(format!("已用 {}", fmt_bytes(d.used as f64))))
                         .child(div().text_color(theme::ok()).child(format!("可用 {}", fmt_bytes(d.avail as f64))))
@@ -2905,7 +2999,7 @@ impl SshDesk {
                 .id(("disk", i))
                 .px_3()
                 .py_2()
-                .rounded_md()
+                .corner_md()
                 .cursor_pointer()
                 .flex()
                 .flex_col()
@@ -2954,7 +3048,7 @@ impl SshDesk {
                             .id(("du", i))
                             .px_3()
                             .py(px(4.))
-                            .rounded_md()
+                            .corner_md()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -2963,11 +3057,18 @@ impl SshDesk {
                             .child(div().w(px(12.)).flex_shrink_0().text_color(if is_dir { theme::accent() } else { theme::faint() }).child(if is_dir { "▸" } else { "·" }))
                             .child(div().w(px(150.)).flex_shrink_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
                                 .text_color(if is_dir { theme::text() } else { theme::muted() }).child(it.name.clone()))
-                            .child(div().flex_1().min_w(px(40.)).h(px(6.)).rounded_full().bg(theme::track())
-                                .child(div().h_full().rounded_full().bg(if is_dir { theme::accent() } else { theme::muted() })
-                                    .w(gpui::relative(anim::smooth(&format!("du{}", it.name), if max > 0 { it.size as f32 / max as f32 } else { 0.0 })))))
-                            .child(div().w(px(70.)).flex_shrink_0().text_right().font_family("Menlo").text_color(theme::text()).child(fmt_bytes(it.size as f64)))
-                            .child(div().w(px(44.)).flex_shrink_0().text_right().font_family("Menlo").text_color(theme::faint()).child(format!("{share:.1}%")))
+                            .child({
+                                let frac = anim::smooth(&format!("du{}", it.name), if max > 0 { it.size as f32 / max as f32 } else { 0.0 });
+                                let color = if is_dir { theme::accent() } else { theme::muted() };
+                                if theme::tty() {
+                                    div().flex_1().min_w(px(40.)).child(theme::meter(frac, color))
+                                } else {
+                                    div().flex_1().min_w(px(40.)).h(px(6.)).corner_full().bg(theme::track())
+                                        .child(div().h_full().corner_full().bg(color).w(gpui::relative(frac)))
+                                }
+                            })
+                            .child(div().w(px(70.)).flex_shrink_0().text_right().font_family(theme::mono_font()).text_color(theme::text()).child(fmt_bytes(it.size as f64)))
+                            .child(div().w(px(44.)).flex_shrink_0().text_right().font_family(theme::mono_font()).text_color(theme::faint()).child(format!("{share:.1}%")))
                             .when(is_dir, |d| d.on_click(cx.listener(move |this, _, _, cx| {
                                 this.load_dir(path.clone(), cx);
                                 this.run_du(path.clone(), cx);
@@ -3036,10 +3137,10 @@ impl SshDesk {
         let id = n.id as usize;
         Some(
             div().absolute().bottom_4().left_6().right_6().flex().justify_center().child(
-                div().relative().px_4().py_2().rounded_lg().bg(theme::card()).border_1()
+                div().relative().px_4().py_2().corner_lg().bg(theme::card()).border_1()
                     .border_color(if n.is_error { theme::bad() } else { theme::border() })
                     .text_xs().text_color(if n.is_error { theme::bad() } else { theme::text() })
-                    .shadow_lg()
+                    .drop_shadow_lg()
                     .child(n.text.clone())
                     .with_animation(("notice", id), Animation::new(anim::panel()).with_easing(anim::ease_out), move |d, t| {
                         d.opacity(t.min(out)).top(px(10. * (1. - t) + 6. * (1. - out)))
@@ -3074,11 +3175,11 @@ impl SshDesk {
                     .id("dialog")
                     .w(px(400.))
                     .p_5()
-                    .rounded_xl()
+                    .corner_xl()
                     .bg(theme::card())
                     .border_1()
                     .border_color(theme::border())
-                    .shadow_lg()
+                    .drop_shadow_lg()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -3224,6 +3325,8 @@ impl Render for SshDesk {
             .flex()
             .bg(theme::bg())
             .text_color(theme::text())
+            // 「终端」风格：整个界面都用终端字体
+            .when_some(theme::ui_font(), |d, f| d.font_family(f))
             .children(left)
             .child(
                 div().flex_1().min_w(px(0.)).h_full().flex().flex_col()
@@ -3300,6 +3403,7 @@ fn main() {
     }
     Application::new().run(|cx: &mut App| {
         input::bind_keys(cx);
+        termfont::register(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-f", FocusSearch, None),
             KeyBinding::new("cmd-alt-1", ShowTerminal, None),
@@ -3350,7 +3454,7 @@ fn main() {
                     MenuItem::action("右侧栏：预览", ShowPreview),
                     MenuItem::separator(),
                     MenuItem::action("切换深色 / 浅色主题", ToggleTheme),
-                    MenuItem::action("终端外观（字体 / 字号 / 行距）", TermSettings),
+                    MenuItem::action("外观（主题 / 终端字体）…", TermSettings),
                 ],
             },
         ]);

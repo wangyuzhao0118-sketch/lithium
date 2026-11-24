@@ -22,11 +22,11 @@ open target/Lithium.app
 - **进程**：按 CPU / 内存 / PID / 名称排序，可按名称、命令行、用户或 PID 搜索，选中后可发送 TERM / KILL。
 - **服务**：systemd 服务列表，可按全部 / 运行中 / 失败筛选，也可按名称或描述搜索；可以启动、停止、重启、设置开机自启，并查看最近日志。需要 root 或免密 sudo。
 - **容器**：Docker / Podman 容器列表，显示状态、CPU、内存、端口，可按全部 / 运行中 / 已停止筛选和搜索，每 2 秒刷新；选中后可以启动、停止、重启、删除，查看最近日志，在终端中跟踪日志（`logs -f`）或进入容器（`exec -it`）。发布到宿主机的端口可以一键转发到本机。当前用户不在 docker 组时会自动尝试免密 sudo，都不行时给出加入 docker 组的命令。
-- **文件**：面包屑导航，双击进入文件夹，双击视频 / 音频在右侧播放器里播放，双击其他文件在右侧预览；键盘操作：↑↓ 选择、回车打开、空格预览、⌫ 或 ⌘↑ 回上一级；可按名称过滤、显示 / 隐藏点文件；可以新建文件夹、重命名（不会覆盖同名文件）、上传、下载到 ~/Downloads、删除；可以直接把 Finder 里的文件拖进列表上传（拖到文件夹上就传进该文件夹）；「编辑」和「在终端中打开」会在右侧终端里执行 `$EDITOR` 或 `cd`。
+- **文件**：面包屑导航，双击进入文件夹，双击视频 / 音频在右侧播放器里播放，双击其他文件在右侧预览；键盘操作：↑↓ 选择、回车打开、空格预览、⌫ 或 ⌘↑ 回上一级；可按名称过滤、显示 / 隐藏点文件；可以新建文件夹、重命名（不会覆盖同名文件）、上传、下载到 ~/Downloads、删除；可以直接把 Finder 里的文件拖进列表上传（拖到文件夹上就传进该文件夹）；「编辑」和「在终端中打开」会在右侧终端里执行 `$EDITOR` 或 `cd`；终端里正在运行 vim、htop 这类全屏程序（或会话已结束）时，改在新标签里执行，不会把命令当成按键敲进去。
 
 ## 主题与图标
 
-- **深色 / 浅色**：顶栏右侧的 ☀ / ☾ 按钮、菜单「显示 → 切换深色 / 浅色主题」或 ⌘⇧T 切换，终端配色一起变，选择会被记住。所有颜色都在 `src/theme.rs` 的调色板里，新增主题只要往 `THEMES` 里加一个 `Palette`。
+- **主题**：共 13 套配色——深色、浅色、Solarized 深 / 浅、Gruvbox 深 / 浅、Catppuccin Mocha / Latte、Nord、Tokyo Night、Dracula、One Dark、终端。「终端」主题让整个界面像是显示在终端里：纯黑底，所有文字都用终端字体（跟着「外观」里选的终端字体走），直角线框，没有阴影，按钮写成 `[ 确定 ]`、悬停时反色，进度条像 htop 那样用字符画成 `[|||||    ]`；这些效果由 `Palette` 的 `tty` 开关控制。在「外观」面板（⌘, 或终端栏右上角「Aa」）里点色块切换，界面和终端配色一起变，选择会被记住。顶栏的 ☀ / ☾ 按钮或 ⌘⇧T 在同系列的深 / 浅版本之间切换（没有浅色版的主题切到「浅色」）。所有颜色都在 `src/theme.rs` 的调色板里，新增主题只要往 `THEMES` 里加一个 `Palette`；`cargo test` 会检查每套主题的文字和终端颜色对比度是否够用。
 - **图标**：`assets/icon-options/` 里是候选图标（SVG）。选定后运行 `tools/make-icon.sh assets/icon-options/xxx.svg` 生成 `assets/AppIcon.icns`，再 `./bundle.sh` 就会打进 App。
 - 配置和状态仍保存在 `~/Library/Application Support/sshdesk/`（沿用改名前的目录，旧的设置和端口转发不会丢）。
 
@@ -45,7 +45,7 @@ open target/Lithium.app
 - **回看历史**：滚轮 / 触控板滚动，Shift+PageUp/PageDown，⌘↑/⌘↓ 翻页，Shift+Home/End 到顶/底。浏览历史时右侧会出现滚动条，底部有「回到底部」按钮。可保留 1 万行历史。
 - **选择与复制**：拖动选择，双击选词，三击选行，Shift+点击扩展选区，⌘A 全选，⌘C 复制，⌘V 粘贴（支持 bracketed paste）。
 - **鼠标模式**：vim（`set mouse=a`）、htop、tmux（`mouse on`）中的点击和滚轮会转发给程序；按住 Shift 可强制本地选择。
-- **字体**：终端栏右上角的「Aa」、菜单「显示 → 终端外观」或 ⌘, 打开设置面板，可以换成系统里任意等宽字体（如 JetBrains Mono、Nerd Font），调字号和行距（紧凑 / 标准 / 宽松），选择会被记住。缺字时自动回退：装了 Nerd Font 就用它补图标，再用苹方补中文，最后是 Apple Color Emoji。连字默认关闭，保证每个字符占一格。
+- **字体**：终端栏右上角的「Aa」、菜单「显示 → 外观」或 ⌘, 打开「外观」面板，可以换成系统里任意等宽字体，调字号和行距（紧凑 / 标准 / 宽松），选择会被记住。程序自带 JetBrains Mono、Fira Code、IBM Plex Mono、Source Code Pro 四款开源字体（`assets/fonts`，SIL OFL 许可，编译进程序，约 3 MB），另外会直接借用系统「终端」App 里的 SF Mono，不用另外安装。缺字时自动回退：装了 Nerd Font 就用它补图标，再用苹方补中文，最后是 Apple Color Emoji。连字默认关闭，保证每个字符占一格。
 - **中文与 emoji**：连续的中日韩文字合成一段排版，每个字严格占两格并居中，和英文混排也能对齐；带组合符号的字符（é、ñ）、emoji 变体、肤色（👍🏽）和国旗（🇨🇳）都能正确显示。
 - **超链接**：支持 OSC 8 超链接（`ls --hyperlink`、`systemctl status`、gcc 报错等程序会直接告诉终端链接地址），平时有淡淡的点线；按住 ⌘ 悬停时链接加实线，底部显示链接地址，⌘+点击打开。指向服务器上文件的 `file://` 链接会在「文件」页打开：文件夹直接进入，文件选中并在右侧预览。普通文字里的网址同样支持 ⌘+点击。
 - **渲染**：线框（单线 / 粗线 / 双线 / 圆角 / 虚线）、方块、阴影、盲文点阵和 Powerline 符号按格子自绘，htop、tmux、vim 分屏、btop 图表的边框上下行严丝合缝；支持波浪线、双线、点线、虚线下划线和单独的下划线颜色（neovim 诊断提示）；支持同步刷新（DEC 2026），全屏程序重绘时不闪；程序查询前景 / 背景色时按当前主题回答。
@@ -58,4 +58,4 @@ open target/Lithium.app
 
 `cargo test` 用 `tests/fixtures` 里的样例输出测试解析逻辑；`sshdesk --selftest 主机名` 对真实服务器跑一遍只读命令（含显卡和容器）并打印解析结果；`sshdesk --selftest-player 主机名 远程路径` 不开窗口，边读边播几秒并打印解码结果（帧数、分辨率、跳转）。`sshdesk --selftest-transfer 主机名` 上传测试文件夹到服务器 /tmp 再下载回来逐字节比对，并测试取消；`sshdesk --selftest-forward 主机名 端口` 测试建立、访问和停止转发；`sshdesk --selftest-preview 主机名 远程路径` 读取文件、判断类型（图片会缓存到本机），再跟随 3 秒。`sshdesk 主机名 --play 远程路径` 启动后直接播放。
 
-界面调试参数（方便截图检查）：`--tab 页面`、`--right terminal|preview|disk|video|transfer`、`--cd 远程目录 [--select 文件名]`、`--dialog forward|mkdir|termfont`（termfont 是终端外观面板）、`--notice 文字`、`--hide-left`、`--hide-right`、`--demo 秒数`（到时间后收起 / 展开两侧栏、切到进程页并弹出提示）、`--term-cmd 命令`（启动 6 秒后在右侧终端执行，用来检查终端渲染）、`--term-hover 行,列`（再过 2 秒模拟按住 ⌘ 悬停在该位置）、`--open-path 远程路径`（和 ⌘+点击 file:// 链接效果相同）。环境变量 `SSHDESK_SLOW_ANIM=10` 让所有动画慢 10 倍，便于观察中间帧。
+界面调试参数（方便截图检查）：`--tab 页面`、`--right terminal|preview|disk|video|transfer`、`--cd 远程目录 [--select 文件名]`、`--dialog forward|mkdir|termfont`（termfont 是「外观」面板）、`--theme 主题key`（如 nord、gruvbox-dark，见 src/theme.rs）、`--notice 文字`、`--hide-left`、`--hide-right`、`--demo 秒数`（到时间后收起 / 展开两侧栏、切到进程页并弹出提示）、`--term-cmd 命令`（启动 6 秒后在右侧终端执行，用来检查终端渲染）、`--term-hover 行,列`（再过 2 秒模拟按住 ⌘ 悬停在该位置）、`--open-path 远程路径`（和 ⌘+点击 file:// 链接效果相同）。环境变量 `SSHDESK_SLOW_ANIM=10` 让所有动画慢 10 倍，便于观察中间帧。

@@ -15,7 +15,7 @@ use gpui::{
 use objc::runtime::{BOOL, NO, Object, YES};
 use objc::{class, msg_send, sel, sel_impl};
 
-use crate::theme;
+use crate::theme::{self, Shape};
 
 type Id = *mut Object;
 
@@ -421,7 +421,7 @@ fn ctl(id: &'static str, text: impl Into<gpui::SharedString>) -> gpui::Stateful<
         .flex()
         .items_center()
         .justify_center()
-        .rounded_md()
+        .corner_md()
         .text_xs()
         .text_color(theme::muted())
         .cursor_pointer()
@@ -495,7 +495,7 @@ impl Render for VideoView {
                 .when_some(status, |d, s| {
                     d.child(
                         div().absolute().bottom_3().left_0().right_0().flex().justify_center().child(
-                            div().px_3().py_1().rounded_md().bg(gpui::black().opacity(0.6)).text_xs()
+                            div().px_3().py_1().corner_md().bg(gpui::black().opacity(0.6)).text_xs()
                                 .text_color(if self.error.is_some() { theme::bad() } else { theme::muted() })
                                 .child(s),
                         ),
@@ -533,9 +533,9 @@ impl Render for VideoView {
                 .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
                 .child(
-                    div().relative().w_full().h(px(4.)).rounded_full().bg(theme::track())
+                    div().relative().w_full().h(px(4.)).corner_full().bg(theme::track())
                         .child(canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
-                        .child(div().h_full().rounded_full().bg(theme::accent()).w(gpui::relative(progress))),
+                        .child(div().h_full().corner_full().bg(theme::accent()).w(gpui::relative(progress))),
                 ),
         )
         .child(
@@ -543,7 +543,7 @@ impl Render for VideoView {
                 .child(ctl("v-back", "« 10").on_click(cx.listener(|v, _, _, cx| v.skip(-10.0, cx))))
                 .child(ctl("v-play", if self.playing { "❚❚" } else { "▶" }).text_sm().on_click(cx.listener(|v, _, _, cx| v.toggle(cx))))
                 .child(ctl("v-fwd", "10 »").on_click(cx.listener(|v, _, _, cx| v.skip(10.0, cx))))
-                .child(div().pl_1().font_family("Menlo").text_xs().text_color(theme::muted()).whitespace_nowrap()
+                .child(div().pl_1().font_family(theme::mono_font()).text_xs().text_color(theme::muted()).whitespace_nowrap()
                     .child(format!("{} / {}", fmt_time(self.pos), self.dur.map(fmt_time).unwrap_or_else(|| "--:--".into()))))
                 .child(div().flex_1())
                 .child(ctl("v-speed", format!("{}×", self.speed)).on_click(cx.listener(|v, _, _, cx| v.cycle_speed(cx))))

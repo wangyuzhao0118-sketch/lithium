@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, EventEmitter, Task, Window, div, prelude::*, px};
 
 use crate::remote::{self, fmt_bytes, sh_quote};
-use crate::theme;
+use crate::theme::{self, Shape};
 
 const PARALLEL: usize = 3;
 /// 不带 macOS 扩展属性，否则会多出 `._xxx` 文件，服务器上的 GNU tar 也会报警告
@@ -420,7 +420,7 @@ fn small_button(id: (&'static str, usize), text: &'static str) -> gpui::Stateful
         .id(id)
         .px_2()
         .py(px(2.))
-        .rounded_md()
+        .corner_md()
         .text_xs()
         .text_color(theme::muted())
         .cursor_pointer()
@@ -511,7 +511,7 @@ impl Transfers {
                         let saved = t.saved_to.clone();
                         div()
                             .p_3()
-                            .rounded_lg()
+                            .corner_lg()
                             .bg(theme::card())
                             .border_1()
                             .border_color(theme::border())
@@ -535,10 +535,15 @@ impl Transfers {
                                         d.child(small_button(("remove", id), "✕").on_click(cx.listener(move |t, _, _, cx| t.remove(id, cx))))
                                     }),
                             )
-                            .child(div().font_family("Menlo").text_xs().text_color(theme::faint()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(route))
+                            .child(div().font_family(theme::mono_font()).text_xs().text_color(theme::faint()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(route))
                             .when(matches!(t.state, State::Running | State::Done), |d| {
-                                d.child(div().h(px(4.)).w_full().rounded_full().bg(theme::track())
-                                    .child(div().h_full().rounded_full().bg(color).w(gpui::relative(crate::anim::smooth(&format!("xfer{id}"), frac * 100.0) / 100.0))))
+                                let frac = crate::anim::smooth(&format!("xfer{id}"), frac * 100.0) / 100.0;
+                                d.child(if theme::tty() {
+                                    theme::meter(frac, color)
+                                } else {
+                                    div().h(px(4.)).w_full().corner_full().bg(theme::track())
+                                        .child(div().h_full().corner_full().bg(color).w(gpui::relative(frac)))
+                                })
                             })
                             .child(div().text_xs().text_color(status_color).child(status))
                     })),

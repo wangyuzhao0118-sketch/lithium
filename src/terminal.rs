@@ -33,7 +33,7 @@ use gpui::{
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::termfont::{self, font_size, line_height};
-use crate::{boxdraw, theme};
+use crate::{boxdraw, theme, theme::Shape};
 
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
@@ -114,6 +114,8 @@ pub struct TerminalView {
     child: Option<Box<dyn Child + Send + Sync>>,
     size: TermSize,
     command: (String, Vec<String>),
+    /// 只在第一次启动时用的参数（新标签里直接执行一条命令）；会话结束后按 Enter 重连时用 `command`
+    first_args: Option<Vec<String>>,
     pub exited: bool,
     pub title: String,
     marked: Option<String>,
@@ -133,7 +135,8 @@ pub struct TerminalView {
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
-    pub fn new(program: &str, args: Vec<String>, cx: &mut Context<Self>) -> Self {
+    /// `first_args` 不为 None 时，第一次启动用它代替 `args`
+    pub fn new(program: &str, args: Vec<String>, first_args: Option<Vec<String>>, cx: &mut Context<Self>) -> Self {
         let events = Arc::new(Mutex::new(Vec::new()));
         let size = TermSize { cols: 80, rows: 24 };
         let blink = cx.spawn(async move |this, cx| {
@@ -165,6 +168,7 @@ impl TerminalView {
             child: None,
             size,
             command: (program.to_string(), args),
+            first_args,
             exited: false,
             title: String::new(),
             marked: None,
@@ -199,7 +203,7 @@ impl TerminalView {
             }
         };
         let mut cmd = CommandBuilder::new(&self.command.0);
-        cmd.args(&self.command.1);
+        cmd.args(self.first_args.take().as_ref().unwrap_or(&self.command.1));
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         if std::env::var("LANG").is_err() {
@@ -316,6 +320,11 @@ impl TerminalView {
         self.blink_on = true;
         self.write(bytes);
         cx.notify();
+    }
+
+    /// 正在运行 vim、htop、less 这类全屏程序（使用备用屏幕）
+    pub fn in_fullscreen_app(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::ALT_SCREEN)
     }
 
     /// 发送一行命令到终端（供外部调用，如「在终端中打开」）
@@ -1309,7 +1318,7 @@ impl Render for TerminalView {
                         .min_w(px(0.))
                         .px_2()
                         .py(px(2.))
-                        .rounded_md()
+                        .corner_md()
                         .bg(theme::card())
                         .border_1()
                         .border_color(theme::border())
@@ -1328,7 +1337,7 @@ impl Render for TerminalView {
                             .id("jump-bottom")
                             .px_3()
                             .py_1()
-                            .rounded_full()
+                            .corner_full()
                             .bg(theme::card())
                             .border_1()
                             .border_color(theme::border())
@@ -1336,7 +1345,7 @@ impl Render for TerminalView {
                             .text_color(theme::muted())
                             .cursor_pointer()
                             .hover(|s| s.text_color(theme::text()))
-                            .shadow_md()
+                            .drop_shadow_md()
                             .child(format!("↓ 回到底部（上方 {} 行）", snap_offset_label(offset_now)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, window, cx| {

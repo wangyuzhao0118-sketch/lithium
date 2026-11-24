@@ -1,7 +1,10 @@
 //! 通过系统 ssh / scp 与服务器交互。
 //! 所有连接共用 ControlMaster 复用通道：右侧终端登录一次后，后台命令直接复用，无需再次认证。
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 pub const CONTROL_PATH: &str = "/tmp/sshdesk-%C";
 
@@ -22,20 +25,37 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// 每条远程命令前面都会加上这一段：输出固定用英文（方便解析），并定义 `__limit 秒数 命令…`：
+/// 超时就结束命令。服务器上有卡死的 NFS 挂载、显卡驱动出问题时，df、nvidia-smi 会一直不返回。
+/// 先试一下服务器上的 timeout 认哪种参数：GNU 的带 -k（发 TERM 后 2 秒还没退出就强杀）；
+/// 不认 -k 的 BusyBox 只限时；没有 timeout，或是参数完全不同的老版 BusyBox，就直接执行。
+pub const PRELUDE: &str = "LC_ALL=C; export LC_ALL; \
+if timeout -k 2 1 true >/dev/null 2>&1; then __limit() { timeout -k 2 \"$@\"; }; \
+elif timeout 1 true >/dev/null 2>&1; then __limit() { timeout \"$@\"; }; \
+else __limit() { shift; \"$@\"; }; fi; ";
+
 /// 在远程执行一条 shell 命令（阻塞，在后台线程调用）
 pub fn run(host: &str, cmd: &str) -> Result<String, String> {
-    run_bytes(host, cmd).map(|b| String::from_utf8_lossy(&b).into_owned())
+    run_within(host, cmd, None)
+}
+
+/// 和 `run` 一样，但最多等 `limit`：超时就结束本地的 ssh 进程并返回错误，调用方不会一直等下去
+pub fn run_within(host: &str, cmd: &str, limit: Option<Duration>) -> Result<String, String> {
+    run_bytes_within(host, cmd, limit).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// 和 `run` 一样，但返回原始字节（预览二进制文件、图片时用）
 pub fn run_bytes(host: &str, cmd: &str) -> Result<Vec<u8>, String> {
-    let out = Command::new("ssh")
-        .args(mux_args())
+    run_bytes_within(host, cmd, None)
+}
+
+fn run_bytes_within(host: &str, cmd: &str, limit: Option<Duration>) -> Result<Vec<u8>, String> {
+    let mut ssh = Command::new("ssh");
+    ssh.args(mux_args())
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, "--"])
-        .arg(format!("LC_ALL=C; export LC_ALL; {cmd}"))
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("无法运行 ssh：{e}"))?;
+        .arg(format!("{PRELUDE}{cmd}"))
+        .stdin(Stdio::null());
+    let out = output_within(ssh, limit)?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -44,12 +64,75 @@ pub fn run_bytes(host: &str, cmd: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// 运行命令并收集输出，和 `Command::output` 一样；`limit` 为 Some 时，超时就结束进程并返回错误
+pub fn output_within(mut cmd: Command, limit: Option<Duration>) -> Result<Output, String> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let Some(limit) = limit else {
+        return cmd.output().map_err(|e| format!("无法运行 {program}：{e}"));
+    };
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法运行 {program}：{e}"))?;
+    // stdout、stderr 各用一个线程读到结束，输出多时也不会互相堵住
+    fn drain<R: Read + Send + 'static>(r: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    }
+    let (out_rx, err_rx) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let deadline = Instant::now() + limit;
+    let timed_out = || format!("服务器 {} 秒内没有响应", limit.as_secs());
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                // 结束本地 ssh 就够了：复用连接的主进程会随之关掉这条会话，读线程拿到 EOF 后自己退出
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(timed_out());
+            }
+            Err(e) => return Err(format!("等待 {program} 失败：{e}")),
+        }
+    };
+    // 进程结束时输出可能还没读完（复用连接时由主进程往管道里写），读完为止，但不超过总时限
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let stdout = out_rx.recv_timeout(left()).map_err(|_| timed_out())?;
+    let stderr = err_rx.recv_timeout(left()).map_err(|_| timed_out())?;
+    Ok(Output { status, stdout, stderr })
+}
+
+/// 没有 root、也不能免密 sudo 时的提示
+pub const NEED_SUDO: &str = "需要 root 或免密 sudo 权限";
+
 /// 以 root 或免密 sudo 执行
 pub fn run_privileged(host: &str, cmd: &str) -> Result<String, String> {
+    run(host, &privileged_cmd(cmd))
+}
+
+/// 新终端标签里要执行的远程命令（`ssh -t 主机 -- 这条`）：执行完留在登录 shell 里，和亲手敲的一样。
+/// 按 Ctrl+C 结束命令（如 `docker logs -f`）时，外层 shell 不会跟着退出（trap）
+pub fn tab_command(cmd: &str) -> String {
+    format!("trap : INT; {cmd}; exec \"${{SHELL:-/bin/sh}}\" -l")
+}
+
+/// 先单独检查能不能免密 sudo，再执行命令。这样命令本身失败时（比如服务配置有错、重启失败）
+/// 返回的是它自己的报错，而不是一律提示没有权限
+pub fn privileged_cmd(cmd: &str) -> String {
     let q = sh_quote(cmd);
-    run(host, &format!(
-        "if [ \"$(id -u)\" = 0 ]; then sh -c {q}; else sudo -n sh -c {q} 2>&1 || {{ echo '需要 root 或免密 sudo 权限' >&2; exit 1; }}; fi"
-    ))
+    format!(
+        "if [ \"$(id -u)\" = 0 ]; then sh -c {q}; \
+elif sudo -n true 2>/dev/null; then sudo -n sh -c {q}; \
+else echo '{NEED_SUDO}' >&2; exit 1; fi"
+    )
 }
 
 // ------------------------------------------------------------------ ~/.ssh/config
@@ -98,14 +181,15 @@ fn parse_config(path: &Path, home: &Path, out: &mut Vec<String>, depth: u8) {
 
 // ------------------------------------------------------------------ 系统状态
 
-const DF_ALL: &str = "df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null";
+// df、nvidia-smi 用 `__limit`（见 PRELUDE）限时：卡死的网络挂载、出问题的显卡驱动会让它们一直不返回
+const DF_ALL: &str = "__limit 5 df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null";
 
 pub const STATS_CMD: &str = "head -1 /proc/stat; echo @@; cat /proc/meminfo; echo @@; cat /proc/loadavg; echo @@; \
-cat /proc/uptime; echo @@; df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null; echo @@; \
+cat /proc/uptime; echo @@; __limit 5 df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null; echo @@; \
 cat /proc/net/dev; echo @@; hostname; uname -sr; nproc; echo @@; \
-command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,uuid \
+command -v nvidia-smi >/dev/null 2>&1 && __limit 10 nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,uuid \
 --format=csv,noheader,nounits 2>/dev/null; echo @@; \
-command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory,process_name --format=csv,noheader,nounits 2>/dev/null; true";
+command -v nvidia-smi >/dev/null 2>&1 && __limit 10 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory,process_name --format=csv,noheader,nounits 2>/dev/null; true";
 
 #[derive(Clone, Default)]
 pub struct Disk {
@@ -353,6 +437,19 @@ pub fn valid_unit(u: &str) -> bool {
     !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@:\\".contains(c))
 }
 
+// 服务名一定要加引号：systemd 用 `\x2d` 这类写法转义（如 `systemd-fsck@dev-disk-by\x2duuid-….service`），
+// 不加引号时 shell 会去掉反斜杠，变成另一个不存在的服务
+
+/// 服务最近的日志
+pub fn journal_cmd(unit: &str) -> String {
+    format!("journalctl -u {} -n 200 --no-pager -o short-iso", sh_quote(unit))
+}
+
+/// 启动 / 停止 / 重启 / 开机自启等
+pub fn systemctl_cmd(action: &str, unit: &str) -> String {
+    format!("systemctl {action} {}", sh_quote(unit))
+}
+
 // ------------------------------------------------------------------ 文件
 
 #[derive(Clone)]
@@ -413,7 +510,7 @@ pub struct DiskInfo {
 }
 
 pub fn df_cmd(path: &str) -> String {
-    format!("{} && pwd && df -P -B1 .", cd_cmd(path))
+    format!("{} && pwd && __limit 5 df -P -B1 .", cd_cmd(path))
 }
 
 /// 磁盘面板：当前目录所在磁盘 + 所有磁盘
@@ -633,5 +730,112 @@ mod tests {
             rename_cmd("/tmp/a b", "/tmp/c"),
             "if [ -e '/tmp/c' ] || [ -L '/tmp/c' ]; then echo '已存在同名文件' >&2; exit 1; fi; mv -- '/tmp/a b' '/tmp/c'"
         );
+    }
+
+    fn fake_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sshdesk-fake-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_bin(dir: &Path, name: &str, body: &str) {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// 像在服务器上那样（带 PRELUDE）用本机 /bin/sh 执行脚本，假命令所在目录放在 PATH 最前面
+    fn sh_with_fakes(dir: &Path, script: &str) -> (i32, String, String) {
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{PRELUDE}{script}"))
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .output()
+            .unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code().unwrap_or(-1), text(&out.stdout), text(&out.stderr))
+    }
+
+    /// 用假的 id / sudo / journalctl / systemctl 真正执行 privileged_cmd 生成的脚本
+    #[test]
+    fn privileged_script() {
+        let dir = fake_dir("sudo");
+        // journalctl 把参数一行一个打出来；systemctl 像重启失败那样报错退出
+        fake_bin(&dir, "journalctl", "printf '%s\\n' \"$@\"");
+        fake_bin(&dir, "systemctl", "printf 'Job for %s failed\\n' \"$2\" >&2; exit 3");
+        let unit = r"systemd-fsck@dev-disk-by\x2duuid-1234.service";
+
+        // root：直接执行，服务名里的反斜杠原样传到 journalctl
+        fake_bin(&dir, "id", "echo 0");
+        let (code, out, _) = sh_with_fakes(&dir, &privileged_cmd(&journal_cmd(unit)));
+        assert_eq!((code, out.lines().nth(1)), (0, Some(unit)));
+
+        // 普通用户 + 免密 sudo：同样不丢反斜杠；命令失败时返回它自己的报错和退出码
+        fake_bin(&dir, "id", "echo 1000");
+        fake_bin(&dir, "sudo", "[ \"$1\" = -n ] && shift; exec \"$@\"");
+        let (code, out, _) = sh_with_fakes(&dir, &privileged_cmd(&journal_cmd(unit)));
+        assert_eq!((code, out.lines().nth(1)), (0, Some(unit)));
+        let (code, _, err) = sh_with_fakes(&dir, &privileged_cmd(&systemctl_cmd("restart", unit)));
+        assert_eq!((code, err.trim()), (3, format!("Job for {unit} failed").as_str()));
+
+        // 不能免密 sudo：提示需要权限，命令不执行
+        fake_bin(&dir, "sudo", "echo 'sudo: a password is required' >&2; exit 1");
+        let (code, out, err) = sh_with_fakes(&dir, &privileged_cmd(&journal_cmd(unit)));
+        assert_eq!((code, out.as_str(), err.trim()), (1, "", NEED_SUDO));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// PRELUDE 里的 __limit：按服务器上 timeout 认的参数选用法，都不行就直接执行
+    #[test]
+    fn limit_fn() {
+        let dir = fake_dir("timeout");
+        let (code, out, _) = sh_with_fakes(&dir, "__limit 5 echo hello world");
+        assert_eq!((code, out.as_str()), (0, "hello world\n"));
+        // GNU：带 -k
+        fake_bin(&dir, "timeout", "echo \"timeout $*\"");
+        let (_, out, _) = sh_with_fakes(&dir, "__limit 5 df -P .");
+        assert_eq!(out, "timeout -k 2 5 df -P .\n");
+        // 不认 -k 的 BusyBox：只限时
+        fake_bin(&dir, "timeout", "[ \"$1\" = -k ] && { echo 'timeout: unrecognized option: k' >&2; exit 1; }; echo \"timeout $*\"");
+        let (_, out, _) = sh_with_fakes(&dir, "__limit 5 df -P .");
+        assert_eq!(out, "timeout 5 df -P .\n");
+        // 老版 BusyBox（timeout -t 秒数 命令）：两种用法都报错，直接执行
+        fake_bin(&dir, "timeout", "[ \"$1\" = -t ] || { echo 'BusyBox usage' >&2; exit 1; }");
+        let (code, out, err) = sh_with_fakes(&dir, "__limit 5 echo hello world");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "hello world\n", ""));
+        assert!(STATS_CMD.contains("; __limit 5 df -P -B1 "));
+        assert_eq!(STATS_CMD.matches("&& __limit 10 nvidia-smi ").count(), 2);
+        assert!(disk_panel_cmd("/data").contains("&& __limit 5 df -P -B1 .; }; echo @@; __limit 5 df -P -B1 -x"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn output_limit() {
+        let sh = |script: &str| {
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c").arg(script);
+            c
+        };
+        // 正常结束：stdout、stderr 都完整（1 MB 也不会堵住）
+        let out = output_within(sh("echo err >&2; head -c 1000000 /dev/zero"), Some(Duration::from_secs(10))).unwrap();
+        assert!(out.status.success());
+        assert_eq!((out.stdout.len(), out.stderr.as_slice()), (1_000_000, b"err\n".as_slice()));
+        // 超时：结束进程并报错，不等命令自己结束
+        let t = Instant::now();
+        let err = output_within(sh("exec sleep 20"), Some(Duration::from_millis(300))).unwrap_err();
+        assert!(err.contains("没有响应"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // 不限时：和 Command::output 一样
+        assert_eq!(output_within(sh("exit 7"), None).unwrap().status.code(), Some(7));
+        assert!(output_within(Command::new("/no/such/program"), None).unwrap_err().starts_with("无法运行"));
+    }
+
+    /// 新标签里的命令：执行完换成登录 shell（这里用 echo 代替 shell，看到它收到 -l）
+    #[test]
+    fn tab_cmd() {
+        let out = Command::new("/bin/sh").arg("-c").arg(tab_command("cd / && pwd")).env("SHELL", "/bin/echo").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/\n-l\n");
     }
 }

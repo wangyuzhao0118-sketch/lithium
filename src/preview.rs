@@ -16,7 +16,7 @@ use gpui::{
 };
 
 use crate::remote::{self, fmt_bytes, sh_quote};
-use crate::theme;
+use crate::theme::{self, Shape};
 
 /// 文本最多读取的字节数
 pub const TEXT_LIMIT: u64 = 1024 * 1024;
@@ -543,7 +543,7 @@ impl PreviewView {
         .flex_1()
         .px_2()
         .py_1()
-        .font_family("Menlo")
+        .font_family(theme::mono_font())
         .text_size(px(11.5))
     }
 }
@@ -553,7 +553,7 @@ fn tool_button(id: &'static str, text: impl Into<SharedString>, active: bool) ->
         .id(id)
         .px_2()
         .py(px(3.))
-        .rounded_md()
+        .corner_md()
         .text_xs()
         .cursor_pointer()
         .whitespace_nowrap()
