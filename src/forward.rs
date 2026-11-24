@@ -253,7 +253,7 @@ mod tests {
     }
 }
 
-/// `sshdesk --selftest-forward 主机 远程端口`：建立转发、访问、再停止
+/// `lithium --selftest-forward 主机 远程端口`：建立转发、访问、再停止
 pub fn selftest(host: &str, port: u16) {
     let f = Forward { host: host.into(), local: pick_local(port), target: "localhost".into(), remote: port };
     let t = std::time::Instant::now();
@@ -268,5 +268,5 @@ pub fn selftest(host: &str, port: u16) {
     let fresh = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let taken = fresh.local_addr().unwrap().port();
     println!("本地端口被别的程序占用：{:?}", start(&Forward { local: taken, ..f.clone() }).err());
-    println!("服务器不存在的连接：{:?}", start(&Forward { host: "no-such-host-sshdesk".into(), ..f }).err());
+    println!("服务器不存在的连接：{:?}", start(&Forward { host: "no-such-host-lithium".into(), ..f }).err());
 }

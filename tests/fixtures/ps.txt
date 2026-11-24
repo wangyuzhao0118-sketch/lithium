@@ -1,8 +1,8 @@
-   1823 postgres                  38.2  6.1 1003456 Ssl     3-04:11:02 postgres: 16/main: checkpointer
-   2211 www-data                  12.4  1.2  198112 S        12:01:33 nginx: worker process
-  99102 alice                 9.8  3.4  556120 Rl          01:12 /usr/bin/python3 -m uvicorn app:app --host 0.0.0.0 --port 8000
-   1201 root                       2.1  0.8  130012 Ssl   14-02:00:10 /usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock
-      1 root                       0.0  0.1   13120 Ss    14-02:01:00 /sbin/init splash
-    412 root                       0.0  0.0       0 I<    14-02:01:00 [kworker/0:1H-kblockd]
-    880 root                       0.0  0.2   24020 Ss    14-02:00:58 /usr/sbin/sshd -D
-   3050 redis                      0.3  0.5   81200 Ssl   14-01:59:11 /usr/bin/redis-server 127.0.0.1:6379
+   1823 postgres                  38.2  6.1 1003456     3-04:11:02 postgres: 16/main: checkpointer
+   2211 www-data                  12.4  1.2  198112        12:01:33 nginx: worker process
+  99102 alice                 9.8  3.4  556120          01:12 /usr/bin/python3 -m uvicorn app:app --host 0.0.0.0 --port 8000
+   1201 root                       2.1  0.8  130012   14-02:00:10 /usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock
+      1 root                       0.0  0.1   13120    14-02:01:00 /sbin/init splash
+    412 root                       0.0  0.0       0    14-02:01:00 [kworker/0:1H-kblockd]
+    880 root                       0.0  0.2   24020    14-02:00:58 /usr/sbin/sshd -D
+   3050 redis                      0.3  0.5   81200   14-01:59:11 /usr/bin/redis-server 127.0.0.1:6379

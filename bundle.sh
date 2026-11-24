@@ -6,7 +6,7 @@ cargo build --release
 APP="target/Lithium.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/sshdesk "$APP/Contents/MacOS/lithium"
+cp target/release/lithium "$APP/Contents/MacOS/lithium"
 ICON=""
 if [ -f assets/AppIcon.icns ]; then
   cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"

@@ -2657,6 +2657,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "lithium"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "chrono",
+ "core-foundation 0.10.0",
+ "core-video",
+ "dirs 7.0.0",
+ "futures",
+ "gpui",
+ "objc",
+ "portable-pty",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4481,22 +4497,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
  "lock_api",
-]
-
-[[package]]
-name = "sshdesk"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "chrono",
- "core-foundation 0.10.0",
- "core-video",
- "dirs 7.0.0",
- "futures",
- "gpui",
- "objc",
- "portable-pty",
 ]
 
 [[package]]

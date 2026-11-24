@@ -13,7 +13,7 @@ open target/Lithium.app
 ## 工作方式
 
 - **服务器列表**：读取 `~/.ssh/config` 里的 `Host` 条目（支持 Include），左下角「编辑 SSH 配置」可直接修改。
-- **连接**：点击服务器后，右侧终端执行系统自带的 `ssh`，开启 ControlMaster 连接复用（`/tmp/sshdesk-*`）。密码、主机指纹确认都在终端里完成，之后后台的监控和管理命令都复用这条连接，不用再次认证。密钥 / ssh-agent 登录的服务器会直接连上。
+- **连接**：点击服务器后，右侧终端执行系统自带的 `ssh`，开启 ControlMaster 连接复用（socket 放在只有自己能访问的 `~/.ssh/lithium/`）。密码、主机指纹确认都在终端里完成，之后后台的监控和管理命令都复用这条连接，不用再次认证。密钥 / ssh-agent 登录的服务器会直接连上。需要输密码的服务器，面板只试连一次，之后只在本机检查终端是否已经登录（`ssh -O check`，不发网络请求），不会反复向服务器发起登录；网络不通时按 4、8、16、32、60 秒逐渐拉长间隔重试，⌘R 立即重试。
 - **概览**：CPU、内存、Swap、负载、网速、磁盘、运行时长（读取 `/proc`，仅支持 Linux），每 2 秒刷新；CPU、内存和上下行网速都有最近 2 分钟的走势图。有 NVIDIA 显卡时（服务器上有 `nvidia-smi`）显示每张卡的利用率、显存、温度、功耗、风扇和走势图，以及占用显卡的进程。
 - **端口转发**：列出服务器上正在监听的端口和进程，一键转发到本机 localhost，再点「在浏览器打开」即可访问 ComfyUI、Jellyfin 这类网页服务；也可以手动输入（`8188`、`9000:8188` 或 `9000:10.0.0.5:80`）。转发直接加在已登录的 SSH 复用连接上（`ssh -O forward`），不用重新认证；会确认本地端口真的由这条连接在监听，被其他程序占用时会提示。转发列表保存在 `~/Library/Application Support/sshdesk/forwards`，下次连上服务器自动恢复，连接重建后也会自动补上。
 - **记住状态**：上次打开的服务器、功能页、侧栏开关、终端栏宽度、终端字体保存在 `~/Library/Application Support/sshdesk/state`，下次启动自动恢复。
@@ -54,8 +54,17 @@ open target/Lithium.app
 
 其他快捷键：⌘B 切换左侧栏，⌘J 切换终端栏，⌘R 刷新，⌘F 聚焦当前页的搜索框（Esc 清空，再按一次回到终端）。输入框支持中文输入法。
 
+## 代码结构
+
+- `src/main.rs`：程序入口、每台服务器的会话状态、连接与定时刷新、终端标签、对话框。
+- `src/layout.rs`：窗口框架——左侧服务器列表、顶栏、中间区域、右侧栏、底部提示和对话框。
+- `src/pages/`：一个功能页一个文件（概览、进程、服务、容器、文件、端口转发，以及右侧栏的磁盘面板和「外观」面板），这一页的状态、操作和界面都在里面。
+- `src/widgets.rs`：各页面共用的按钮、进度条、走势图、卡片等小部件。
+- `src/remote.rs`：拼远程命令、通过 ssh 执行（连接复用、超时）并解析输出；`docker.rs`、`forward.rs`、`transfer.rs`、`preview.rs` 分别负责容器、端口转发、传输队列和文件预览，`player.rs` 和 `media.rs` 负责音视频播放（AVPlayer 解码，本机 HTTP 转发服务器上的文件）。
+- `src/terminal.rs`、`boxdraw.rs`、`termfont.rs`：内置终端、线框字符自绘、终端字体；`theme.rs`：配色；`anim.rs`：动画；`input.rs`：输入框；`state.rs`：记住界面状态。
+
 ## 测试
 
-`cargo test` 用 `tests/fixtures` 里的样例输出测试解析逻辑；`sshdesk --selftest 主机名` 对真实服务器跑一遍只读命令（含显卡和容器）并打印解析结果；`sshdesk --selftest-player 主机名 远程路径` 不开窗口，边读边播几秒并打印解码结果（帧数、分辨率、跳转）。`sshdesk --selftest-transfer 主机名` 上传测试文件夹到服务器 /tmp 再下载回来逐字节比对，并测试取消；`sshdesk --selftest-forward 主机名 端口` 测试建立、访问和停止转发；`sshdesk --selftest-preview 主机名 远程路径` 读取文件、判断类型（图片会缓存到本机），再跟随 3 秒。`sshdesk 主机名 --play 远程路径` 启动后直接播放。
+`cargo test` 用 `tests/fixtures` 里的样例输出测试解析逻辑；`lithium --selftest 主机名` 对真实服务器跑一遍只读命令（含显卡和容器）并打印解析结果；`lithium --selftest-player 主机名 远程路径` 不开窗口，边读边播几秒并打印解码结果（帧数、分辨率、跳转）。`lithium --selftest-transfer 主机名` 上传测试文件夹到服务器 /tmp 再下载回来逐字节比对，并测试取消；`lithium --selftest-forward 主机名 端口` 测试建立、访问和停止转发；`lithium --selftest-preview 主机名 远程路径` 读取文件、判断类型（图片会缓存到本机），再跟随 3 秒。`lithium 主机名 --play 远程路径` 启动后直接播放。
 
-界面调试参数（方便截图检查）：`--tab 页面`、`--right terminal|preview|disk|video|transfer`、`--cd 远程目录 [--select 文件名]`、`--dialog forward|mkdir|termfont`（termfont 是「外观」面板）、`--theme 主题key`（如 nord、gruvbox-dark，见 src/theme.rs）、`--notice 文字`、`--hide-left`、`--hide-right`、`--demo 秒数`（到时间后收起 / 展开两侧栏、切到进程页并弹出提示）、`--term-cmd 命令`（启动 6 秒后在右侧终端执行，用来检查终端渲染）、`--term-hover 行,列`（再过 2 秒模拟按住 ⌘ 悬停在该位置）、`--open-path 远程路径`（和 ⌘+点击 file:// 链接效果相同）。环境变量 `SSHDESK_SLOW_ANIM=10` 让所有动画慢 10 倍，便于观察中间帧。
+界面调试参数（方便截图检查）：`--tab 页面`、`--right terminal|preview|disk|video|transfer`、`--cd 远程目录 [--select 文件名]`、`--dialog forward|mkdir|termfont`（termfont 是「外观」面板）、`--theme 主题key`（如 nord、gruvbox-dark，见 src/theme.rs）、`--notice 文字`、`--hide-left`、`--hide-right`、`--demo 秒数`（到时间后收起 / 展开两侧栏、切到进程页并弹出提示）、`--term-cmd 命令`（启动 6 秒后在右侧终端执行，用来检查终端渲染）、`--term-hover 行,列`（再过 2 秒模拟按住 ⌘ 悬停在该位置）、`--open-path 远程路径`（和 ⌘+点击 file:// 链接效果相同）。环境变量 `LITHIUM_SLOW_ANIM=10` 让所有动画慢 10 倍，便于观察中间帧。

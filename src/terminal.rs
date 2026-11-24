@@ -1660,7 +1660,7 @@ mod tests {
         data_tx.send(b"hello".to_vec()).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(row_text(&shared, 0), "hello");
-        assert!(matches!(wake_rx.try_next(), Ok(Some(Wake::Dirty))));
+        assert!(matches!(wake_rx.try_recv(), Ok(Wake::Dirty)));
 
         // 开始同步刷新后数据先缓存；收不到结束标记，超时后也要显示出来
         data_tx.send(b"\r\n\x1b[?2026hworld".to_vec()).unwrap();
@@ -1674,7 +1674,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert!(row_text(&shared, 2).contains("连接已结束"));
         let mut got_exit = false;
-        while let Ok(Some(w)) = wake_rx.try_next() {
+        while let Ok(w) = wake_rx.try_recv() {
             got_exit |= matches!(w, Wake::Exited);
         }
         assert!(got_exit);

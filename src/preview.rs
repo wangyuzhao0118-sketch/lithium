@@ -205,6 +205,7 @@ fn longest(lines: &[SharedString]) -> usize {
 }
 
 fn cache_dir() -> PathBuf {
+    // 和配置目录一样沿用改名前的名字
     dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("sshdesk").join("preview")
 }
 
@@ -701,7 +702,7 @@ mod tests {
     /// 在本机执行 read_cmd 生成的脚本
     #[test]
     fn script() {
-        let dir = std::env::temp_dir().join(format!("sshdesk-preview-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lithium-preview-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("it's a file.txt");
         std::fs::write(&f, "line1\nline2\nline3\n").unwrap();
@@ -719,7 +720,7 @@ mod tests {
     }
 }
 
-/// `sshdesk --selftest-preview 主机 路径`：读取、判断类型、跟随 3 秒
+/// `lithium --selftest-preview 主机 路径`：读取、判断类型、跟随 3 秒
 pub fn selftest(host: &str, path: &str) {
     let t = std::time::Instant::now();
     match remote::run_bytes(host, &read_cmd(path, false, TEXT_LIMIT)) {

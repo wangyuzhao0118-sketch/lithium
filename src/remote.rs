@@ -3,21 +3,88 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-pub const CONTROL_PATH: &str = "/tmp/sshdesk-%C";
-
 pub fn mux_args() -> Vec<String> {
-    [
-        "-o", "ControlMaster=auto",
-        "-o", &format!("ControlPath={CONTROL_PATH}"),
-        "-o", "ControlPersist=10m",
-        "-o", "ServerAliveInterval=30",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    mux_args_in(control_dir())
+}
+
+fn mux_args_in(dir: Option<&Path>) -> Vec<String> {
+    let mut v: Vec<String> = match dir {
+        // 路径里可能有空格，加引号（ssh 解析 -o 的值时会去掉）
+        Some(dir) => vec![
+            "-o".into(), "ControlMaster=auto".into(),
+            "-o".into(), format!("ControlPath=\"{}/%C\"", dir.display()),
+            "-o".into(), "ControlPersist=10m".into(),
+        ],
+        None => vec!["-o".into(), "ControlMaster=no".into(), "-o".into(), "ControlPath=none".into()],
+    };
+    v.extend(["-o".into(), "ServerAliveInterval=30".into()]);
+    v
+}
+
+/// 连接复用的 socket 放在只有自己能访问的目录里（`~/.ssh/lithium`，权限 700），不放 /tmp：
+/// /tmp 谁都能写，socket 的文件名又能推算出来，同一台 Mac 上的其他账户可以抢先放一个假的。
+/// 用户目录的路径太长（socket 路径有长度上限）时退到 `/tmp/lithium-用户ID`，同样要求只有自己能访问；
+/// 两个都不行就不复用连接。
+pub fn control_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let uid = getuid();
+        let home = dirs::home_dir().map(|h| h.join(".ssh").join("lithium"));
+        let tmp = Some(PathBuf::from(format!("/tmp/lithium-{uid}")));
+        let dir = [home, tmp].into_iter().flatten().find(|d| fits_socket(d) && private_dir(d, uid));
+        if dir.is_none() {
+            eprintln!("没有只属于自己的目录可以存放连接复用的 socket，不复用连接");
+        }
+        dir
+    })
+    .as_deref()
+}
+
+unsafe extern "C" {
+    safe fn getuid() -> u32;
+}
+
+/// 这个目录放得下复用 socket 吗：`%C` 展开后是 40 位十六进制；ssh 建 socket 时先用
+/// 「路径.16 位随机字符」的临时名再改名；macOS 上 socket 路径最多 103 字节
+fn fits_socket(dir: &Path) -> bool {
+    dir.as_os_str().len() + "/".len() + 40 + ".".len() + 16 <= 103
+}
+
+/// 建好目录并确认只有自己能访问：是真目录（不是符号链接）、属于当前用户、别人没有任何权限
+fn private_dir(dir: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && m.uid() == uid => {
+            m.mode() & 0o077 == 0 || std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// 本机有没有这台服务器的复用连接（`ssh -O check` 只连本机的 socket，不发网络请求）
+pub fn master_running(host: &str) -> bool {
+    Command::new("ssh")
+        .args(mux_args())
+        .args(["-o", "BatchMode=yes", "-O", "check", host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// ssh 的报错是不是要用户自己登录才能解决：输密码、确认主机指纹、输验证码……
+pub fn needs_login(err: &str) -> bool {
+    ["Permission denied", "Host key", "passphrase", "verification", "authentication"].iter().any(|k| err.contains(k))
+}
+
+/// 网络原因连不上时，第几次失败后隔多久再试：4、8、16、32 秒，之后每 60 秒一次
+pub fn retry_delay(fails: u32) -> Duration {
+    Duration::from_secs((2u64 << fails.clamp(1, 5)).min(60))
 }
 
 /// 单引号转义，用于拼接远程 shell 命令
@@ -349,7 +416,7 @@ pub fn parse_disks(s: &str) -> Vec<Disk> {
 
 // ------------------------------------------------------------------ 进程
 
-pub const PS_CMD: &str = "ps -eo pid=,user:24=,pcpu=,pmem=,rss=,stat=,etime=,args= --sort=-pcpu | head -400";
+pub const PS_CMD: &str = "ps -eo pid=,user:24=,pcpu=,pmem=,rss=,etime=,args= --sort=-pcpu | head -400";
 
 #[derive(Clone)]
 pub struct Proc {
@@ -358,7 +425,6 @@ pub struct Proc {
     pub cpu: f32,
     pub mem: f32,
     pub rss: u64,
-    pub stat: String,
     pub etime: String,
     pub name: String,
     pub args: String,
@@ -373,7 +439,6 @@ pub fn parse_ps(s: &str) -> Vec<Proc> {
             let cpu = p.next()?.parse().ok()?;
             let mem = p.next()?.parse().ok()?;
             let rss = p.next()?.parse::<u64>().ok()? * 1024;
-            let stat = p.next()?.to_string();
             let etime = p.next()?.to_string();
             let args: Vec<&str> = p.collect();
             let args = args.join(" ");
@@ -384,7 +449,7 @@ pub fn parse_ps(s: &str) -> Vec<Proc> {
             } else {
                 first.rsplit('/').next().unwrap_or(first).trim_end_matches(':').to_string()
             };
-            Some(Proc { pid, user, cpu, mem, rss, stat, etime, name, args })
+            Some(Proc { pid, user, cpu, mem, rss, etime, name, args })
         })
         .collect()
 }
@@ -676,6 +741,48 @@ mod tests {
         assert_eq!(p[2].name, "python3");
         assert_eq!(p[5].name, "kworker/0:1H-kblockd");
         assert_eq!(p[0].rss, 1003456 * 1024);
+        assert_eq!((p[0].etime.as_str(), p[1].args.as_str()), ("3-04:11:02", "nginx: worker process"));
+    }
+
+    /// 复用 socket 的目录：放得下 socket 路径，只有自己能访问
+    #[test]
+    fn control_dir_checks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        assert!(fits_socket(Path::new("/Users/alice/.ssh/lithium")));
+        assert!(fits_socket(Path::new(&"a".repeat(45))) && !fits_socket(Path::new(&"a".repeat(46))));
+        let uid = getuid();
+        let base = fake_dir("cm");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // 新建的目录（连同上级）是 700；已有的目录权限太宽时改成 700
+        let d = base.join("a").join("b");
+        assert!(private_dir(&d, uid));
+        assert_eq!((mode(&d), mode(&base.join("a"))), (0o700, 0o700));
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir(&d, uid));
+        assert_eq!(mode(&d), 0o700);
+        // 符号链接、别人的目录都不用
+        let link = base.join("link");
+        symlink(&d, &link).unwrap();
+        assert!(!private_dir(&link, uid));
+        assert!(!private_dir(&d, uid + 1));
+        std::fs::remove_dir_all(&base).unwrap();
+
+        let a = mux_args_in(Some(Path::new("/Users/a b/.ssh/lithium")));
+        assert!(a.contains(&"ControlPath=\"/Users/a b/.ssh/lithium/%C\"".to_string()));
+        assert!(mux_args_in(None).contains(&"ControlMaster=no".to_string()));
+    }
+
+    #[test]
+    fn login_errors() {
+        assert!(needs_login("wang@myserver: Permission denied (publickey,password)."));
+        assert!(needs_login("Host key verification failed."));
+        assert!(needs_login("Received disconnect from 10.0.0.9 port 22:2: Too many authentication failures"));
+        assert!(!needs_login("ssh: connect to host 10.0.0.9 port 22: Operation timed out"));
+        assert!(!needs_login("ssh: connect to host 10.0.0.9 port 22: Connection refused"));
+        assert!(!needs_login("kex_exchange_identification: read: Connection reset by peer"));
+        assert!(!needs_login("服务器 45 秒内没有响应"));
+        let secs: Vec<u64> = (1..=7).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(secs, [4, 8, 16, 32, 60, 60, 60]);
     }
 
     #[test]
@@ -733,7 +840,7 @@ mod tests {
     }
 
     fn fake_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sshdesk-fake-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lithium-fake-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

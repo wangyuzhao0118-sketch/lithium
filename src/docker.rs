@@ -174,7 +174,7 @@ mod tests {
     /// 用假的 docker 命令真正执行一遍 list_cmd 生成的脚本
     #[test]
     fn script() {
-        let dir = std::env::temp_dir().join(format!("sshdesk-fake-docker-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lithium-fake-docker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fake = |body: &str| {

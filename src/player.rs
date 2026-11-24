@@ -565,7 +565,7 @@ mod tests {
     }
 }
 
-/// `sshdesk --selftest-player 主机 路径`：不开窗口，播放几秒并打印解码结果
+/// `lithium --selftest-player 主机 路径`：不开窗口，播放几秒并打印解码结果
 pub fn selftest(url: &str, is_file: bool) {
     use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
     let Some(n) = Native::open(url, is_file) else {
@@ -584,7 +584,7 @@ pub fn selftest(url: &str, is_file: bool) {
             frames += 1;
             last = Some((f.get_width(), f.get_height(), f.get_pixel_format()));
         }
-        if std::env::var("SSHDESK_DEBUG").is_ok() && frames % 30 == 0 {
+        if std::env::var("LITHIUM_DEBUG").is_ok() && frames % 30 == 0 {
             let rate: f32 = unsafe { msg_send![n.player, rate] };
             let tcs: isize = unsafe { msg_send![n.player, timeControlStatus] };
             println!("  t={:.1} pos={:.2} rate={rate} tcs={tcs} frames={frames}", start.elapsed().as_secs_f32(), n.current());

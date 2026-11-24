@@ -376,7 +376,7 @@ fn run_download(host: &str, src: &str, dest_dir: &Path, id: usize, sh: &Shared) 
     if let Ok(out) = remote::run(host, &size_cmd) {
         sh.total.store(out.trim().parse().map(round_record).unwrap_or(0), Ordering::Relaxed);
     }
-    let tmp = dest_dir.join(format!(".sshdesk-{}-{id}.part", std::process::id()));
+    let tmp = dest_dir.join(format!(".lithium-{}-{id}.part", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("无法写入 {}：{e}", dest_dir.display()))?;
     let result = (|| {
@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn estimate_and_names() {
-        let dir = std::env::temp_dir().join(format!("sshdesk-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lithium-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/a.txt"), vec![0u8; 1000]).unwrap();
@@ -573,7 +573,7 @@ mod tests {
     }
 }
 
-/// `sshdesk --selftest-transfer 主机`：上传一个测试文件夹到服务器 /tmp，再下载回来逐字节比对，并测试取消
+/// `lithium --selftest-transfer 主机`：上传一个测试文件夹到服务器 /tmp，再下载回来逐字节比对，并测试取消
 pub fn selftest(host: &str) {
     fn files(dir: &Path, base: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
         let mut list: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
@@ -591,7 +591,7 @@ pub fn selftest(host: &str) {
         }
     }
     let pid = std::process::id();
-    let base = std::env::temp_dir().join(format!("sshdesk-xfer-{pid}"));
+    let base = std::env::temp_dir().join(format!("lithium-xfer-{pid}"));
     let src = base.join("上传 测试");
     std::fs::create_dir_all(src.join("子目录/深一层")).unwrap();
     std::fs::write(src.join("说明.txt"), "你好，Lithium\n").unwrap();
@@ -599,7 +599,7 @@ pub fn selftest(host: &str) {
     let big: Vec<u8> = (0..30_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
     std::fs::write(src.join("子目录/深一层/big.bin"), &big).unwrap();
     std::os::unix::fs::symlink("说明.txt", src.join("链接")).unwrap();
-    let remote_dir = format!("/tmp/sshdesk-selftest-{pid}");
+    let remote_dir = format!("/tmp/lithium-selftest-{pid}");
 
     let sh = Shared::default();
     let t = Instant::now();
