@@ -68,3 +68,7 @@ open target/Lithium.app
 `cargo test` 用 `tests/fixtures` 里的样例输出测试解析逻辑；`lithium --selftest 主机名` 对真实服务器跑一遍只读命令（含显卡和容器）并打印解析结果；`lithium --selftest-player 主机名 远程路径` 不开窗口，边读边播几秒并打印解码结果（帧数、分辨率、跳转）。`lithium --selftest-transfer 主机名` 上传测试文件夹到服务器 /tmp 再下载回来逐字节比对，并测试取消；`lithium --selftest-forward 主机名 端口` 测试建立、访问和停止转发；`lithium --selftest-preview 主机名 远程路径` 读取文件、判断类型（图片会缓存到本机），再跟随 3 秒。`lithium 主机名 --play 远程路径` 启动后直接播放。
 
 界面调试参数（方便截图检查）：`--tab 页面`、`--right terminal|preview|disk|video|transfer`、`--cd 远程目录 [--select 文件名]`、`--dialog forward|mkdir|termfont`（termfont 是「外观」面板）、`--theme 主题key`（如 nord、gruvbox-dark，见 src/theme.rs）、`--notice 文字`、`--hide-left`、`--hide-right`、`--demo 秒数`（到时间后收起 / 展开两侧栏、切到进程页并弹出提示）、`--term-cmd 命令`（启动 6 秒后在右侧终端执行，用来检查终端渲染）、`--term-hover 行,列`（再过 2 秒模拟按住 ⌘ 悬停在该位置）、`--open-path 远程路径`（和 ⌘+点击 file:// 链接效果相同）。环境变量 `LITHIUM_SLOW_ANIM=10` 让所有动画慢 10 倍，便于观察中间帧。
+
+## 许可
+
+代码以 [MIT 许可](LICENSE) 发布。`assets/fonts` 里的内置字体各自使用 SIL Open Font License 1.1，许可证文件在对应的字体文件夹里。
