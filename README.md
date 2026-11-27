@@ -1,13 +1,26 @@
-# prj22 · Lithium
+# Lithium
+
+**中文** | [English](README.en.md)
 
 用 Rust + GPUI 写的 macOS 原生 SSH 服务器管理器。布局仿 Claude / Codex 桌面端：左侧栏是服务器列表和功能导航，中间是主内容，右侧栏可在 SSH 终端、文件预览、磁盘占用、视频播放器和传输队列之间切换。服务器上不需要安装任何东西。
 
-## 运行
+## 安装
+
+从 [Releases](https://github.com/wangyuzhao0118-sketch/lithium/releases/latest) 下载 `Lithium-v…-macos-arm64.zip`，解压后把 `Lithium.app` 拖进「应用程序」。需要 macOS 11 以上、Apple 芯片的 Mac。
+
+App 没有经过苹果公证，第一次打开会被系统拦下（提示「无法打开」或「已损坏」）。可以右键点 App → 打开，或者执行一次下面的命令去掉下载隔离标记：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Lithium.app
+```
+
+## 从源码编译
 
 ```bash
 ./bundle.sh                          # 编译并生成 target/Lithium.app
 open target/Lithium.app
 # 或开发时：cargo run -- [主机名] [--tab overview|processes|services|files]
+tools/release.sh                     # 生成发布用的压缩包，程序里不带本机路径
 ```
 
 ## 工作方式

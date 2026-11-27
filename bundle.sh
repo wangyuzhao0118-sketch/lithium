@@ -6,7 +6,9 @@ cargo build --release
 APP="target/Lithium.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/lithium "$APP/Contents/MacOS/lithium"
+cp "${CARGO_TARGET_DIR:-target}/release/lithium" "$APP/Contents/MacOS/lithium"
+cp LICENSE "$APP/Contents/Resources/LICENSE"
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 ICON=""
 if [ -f assets/AppIcon.icns ]; then
   cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -27,7 +29,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>local.lithium</string>
   <key>CFBundleExecutable</key><string>lithium</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   $ICON
   <key>NSHighResolutionCapable</key><true/>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
