@@ -54,6 +54,7 @@ impl Lithium {
 
     pub(crate) fn container_action(&mut self, action: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(cli), Some(c)) = (self.docker_cli(), self.selected_container()) else { return };
+        let Some(host) = self.current.clone() else { return };
         if !docker::valid_ref(&c.id) {
             return;
         }
@@ -64,27 +65,31 @@ impl Lithium {
             "rm" => "删除",
             _ => action,
         };
+        let prompt = format!("确定{label} {host} 上的容器「{}」？", c.name);
         let go = move |app: &mut Lithium, cx: &mut Context<Lithium>| {
             app.notify_user(format!("正在{label} {}…", c.name), false);
             let (id, name) = (c.id.clone(), c.name.clone());
-            app.run(false, docker::action_cmd(&cli, action, &c.id), cx, Box::new(move |app, _, res, cx| {
+            app.run_on(host, false, docker::action_cmd(&cli, action, &c.id), None, cx, Box::new(move |app, host, res, cx| {
+                let removed = action == "rm" && res.is_ok();
                 match res {
-                    Ok(_) => app.notify_user(format!("{name}：已{label}"), false),
-                    Err(e) => app.notify_user(format!("{name}：{e}"), true),
+                    Ok(_) => app.notify_user(format!("{host} / {name}：已{label}"), false),
+                    Err(e) => app.notify_user(format!("{host} / {name}：{e}"), true),
                 }
-                if action == "rm" {
-                    if let Some(s) = app.session_mut() {
-                        s.docker.sel = None;
+                if removed && let Some(s) = app.sessions.get_mut(host) && s.docker.sel.as_ref() == Some(&id) {
+                    s.docker.sel = None;
+                    s.docker.logs = None;
+                }
+                if app.current.as_deref() == Some(host) {
+                    if !removed && app.session().and_then(|s| s.docker.sel.as_ref()) == Some(&id) {
+                        app.load_container_logs(id, cx);
                     }
-                } else {
-                    app.load_container_logs(id, cx);
+                    app.tick(cx);
                 }
-                app.tick(cx);
             }));
         };
         if matches!(action, "stop" | "restart" | "rm") {
             let detail = (action == "rm").then_some("容器会被删除（镜像和数据卷保留），此操作不可恢复。");
-            let rx = window.prompt(PromptLevel::Warning, &format!("确定{label}容器「{}」？", self.selected_container().map(|c| c.name).unwrap_or_default()), detail, &[label, "取消"], cx);
+            let rx = window.prompt(PromptLevel::Warning, &prompt, detail, &[label, "取消"], cx);
             cx.spawn(async move |this, cx| {
                 if rx.await == Ok(0) {
                     this.update(cx, |app, cx| go(app, cx)).ok();

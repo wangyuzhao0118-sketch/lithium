@@ -43,7 +43,7 @@ pub(crate) fn sort_procs(p: &mut [Proc], by: ProcSort) {
         ProcSort::Cpu => p.sort_by(|a, b| b.cpu.total_cmp(&a.cpu)),
         ProcSort::Mem => p.sort_by(|a, b| b.mem.total_cmp(&a.mem)),
         ProcSort::Pid => p.sort_by_key(|x| x.pid),
-        ProcSort::Name => p.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        ProcSort::Name => p.sort_by_cached_key(|p| p.name.to_lowercase()),
     }
 }
 
@@ -58,11 +58,12 @@ pub(crate) struct Procs {
 impl Lithium {
     pub(crate) fn kill_selected(&mut self, sig: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.session() else { return };
+        let Some(host) = self.current.clone() else { return };
         let Some(pid) = s.procs.sel else { return };
         let name = s.procs.list.iter().find(|p| p.pid == pid).map(|p| p.name.clone()).unwrap_or_default();
         let rx = window.prompt(
             PromptLevel::Warning,
-            &format!("向进程 {pid}（{name}）发送 SIG{sig}？"),
+            &format!("向 {host} 上的进程 {pid}（{name}）发送 SIG{sig}？"),
             None,
             &["确定", "取消"],
             cx,
@@ -73,12 +74,14 @@ impl Lithium {
             }
             this.update(cx, |app, cx| {
                 let cmd = format!("kill -{sig} {pid} 2>/dev/null || sudo -n kill -{sig} {pid}");
-                app.run(false, cmd, cx, Box::new(move |app, _, res, cx| {
+                app.run_on(host, false, cmd, None, cx, Box::new(move |app, host, res, cx| {
                     match res {
-                        Ok(_) => app.notify_user(format!("已向 {pid} 发送 SIG{sig}"), false),
-                        Err(e) => app.notify_user(format!("操作失败：{e}"), true),
+                        Ok(_) => app.notify_user(format!("{host}：已向 {pid} 发送 SIG{sig}"), false),
+                        Err(e) => app.notify_user(format!("{host}：操作失败：{e}"), true),
                     }
-                    app.tick(cx);
+                    if app.current.as_deref() == Some(host) {
+                        app.tick(cx);
+                    }
                 }));
             })
             .ok();

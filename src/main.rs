@@ -140,6 +140,8 @@ enum DialogKind {
 
 struct Dialog {
     kind: DialogKind,
+    host: String,
+    cwd: String,
     input: Entity<TextInput>,
     _sub: Subscription,
 }
@@ -397,16 +399,19 @@ impl Lithium {
     // ---------------------------------------------------------------- 远程调用
 
     fn run(&mut self, privileged: bool, cmd: String, cx: &mut Context<Self>, done: Done) {
-        self.run_with(privileged, cmd, None, cx, done);
+        if let Some(host) = self.current.clone() {
+            self.run_on(host, privileged, cmd, None, cx, done);
+        }
     }
 
     /// 定时刷新用：最多等 REFRESH_TIMEOUT。否则服务器上一条卡住的命令会让刷新永远停在「进行中」
     fn run_limited(&mut self, cmd: String, cx: &mut Context<Self>, done: Done) {
-        self.run_with(false, cmd, Some(REFRESH_TIMEOUT), cx, done);
+        if let Some(host) = self.current.clone() {
+            self.run_on(host, false, cmd, Some(REFRESH_TIMEOUT), cx, done);
+        }
     }
 
-    fn run_with(&mut self, privileged: bool, cmd: String, limit: Option<Duration>, cx: &mut Context<Self>, done: Done) {
-        let Some(host) = self.current.clone() else { return };
+    fn run_on(&mut self, host: String, privileged: bool, cmd: String, limit: Option<Duration>, cx: &mut Context<Self>, done: Done) {
         cx.spawn(async move |this, cx| {
             let h = host.clone();
             let res = cx
@@ -683,6 +688,8 @@ impl Lithium {
     // ---------------------------------------------------------------- 对话框
 
     fn open_dialog(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(host), Some(session)) = (self.current.clone(), self.session()) else { return };
+        let cwd = session.files.cwd.clone();
         let input = cx.new(|cx| {
             let placeholder = match kind {
                 DialogKind::Forward => "例如 8188，或 9000:8188，或 9000:10.0.0.5:80",
@@ -705,7 +712,7 @@ impl Lithium {
             InputEvent::Changed => {}
         });
         window.focus(&input.read(cx).focus_handle(cx));
-        self.dialog = Some(Dialog { kind, input, _sub: sub });
+        self.dialog = Some(Dialog { kind, host, cwd, input, _sub: sub });
         cx.notify();
     }
 
@@ -719,8 +726,7 @@ impl Lithium {
         let Some(d) = &self.dialog else { return };
         let name = d.input.read(cx).text().trim().to_string();
         if matches!(d.kind, DialogKind::Forward) {
-            let Some(host) = self.current.clone() else { return };
-            match forward::parse_input(&host, &name) {
+            match forward::parse_input(&d.host, &name) {
                 Ok(f) => {
                     self.close_dialog(window, cx);
                     self.add_forward(f, cx);
@@ -737,7 +743,8 @@ impl Lithium {
             cx.notify();
             return;
         }
-        let Some(cwd) = self.session().map(|s| s.files.cwd.clone()) else { return };
+        let host = d.host.clone();
+        let cwd = d.cwd.clone();
         let target = remote::join(&cwd, &name);
         let (cmd, ok_msg) = match &d.kind {
             DialogKind::NewFolder => (format!("mkdir -- {}", remote::sh_quote(&target)), format!("已创建文件夹 {name}")),
@@ -749,12 +756,12 @@ impl Lithium {
             DialogKind::Forward => return,
         };
         self.close_dialog(window, cx);
-        self.run(false, cmd, cx, Box::new(move |app, _, res, cx| {
+        self.run_on(host, false, cmd, None, cx, Box::new(move |app, host, res, cx| {
             match res {
-                Ok(_) => app.notify_user(ok_msg, false),
-                Err(e) => app.notify_user(format!("操作失败：{e}"), true),
+                Ok(_) => app.notify_user(format!("{host}：{ok_msg}"), false),
+                Err(e) => app.notify_user(format!("{host}：操作失败：{e}"), true),
             }
-            app.load_dir_select(cwd, Some(name), cx);
+            app.refresh_files_at(host, &cwd, Some(name), cx);
         }));
     }
 

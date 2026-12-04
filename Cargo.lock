@@ -2670,6 +2670,8 @@ dependencies = [
  "gpui",
  "objc",
  "portable-pty",
+ "rustix 1.1.6",
+ "tempfile",
 ]
 
 [[package]]

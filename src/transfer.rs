@@ -138,13 +138,12 @@ impl Transfers {
         t.sample = (Instant::now(), 0);
         t.speed = 0.0;
         let sh = t.shared.clone();
-        let (kind, id, host, local, remote) = (t.kind, t.id, t.host.clone(), t.local.clone(), t.remote.clone());
+        let (kind, host, local, remote) = (t.kind, t.host.clone(), t.local.clone(), t.remote.clone());
         std::thread::spawn(move || {
             let res = match kind {
                 Kind::Upload => run_upload(&host, &local, &remote, &sh).map(|_| None),
-                Kind::Download => run_download(&host, &remote, &local, id, &sh).map(Some),
+                Kind::Download => run_download(&host, &remote, &local, &sh).map(Some),
             };
-            let res = if sh.cancel.load(Ordering::SeqCst) { Err("已取消".into()) } else { res };
             *sh.result.lock().unwrap() = Some(res);
         });
     }
@@ -301,8 +300,24 @@ fn remote_dir_expr(dir: &str) -> String {
 /// 等待两个进程结束，汇总错误信息
 fn finish(sh: &Shared, errs: Vec<(&str, JoinHandle<String>)>, copy: std::io::Result<()>) -> Result<(), String> {
     let mut children = std::mem::take(&mut *sh.children.lock().unwrap());
-    // 每个进程都要 wait，不能用会短路的 all()
-    let ok = children.iter_mut().map(|c| c.wait().map(|s| s.success()).unwrap_or(false)).fold(true, |a, b| a && b);
+    // 字节传完后 tar 或 ssh 还可能在收尾，这时取消也要能结束它们。
+    let mut ok = true;
+    while !children.is_empty() {
+        let cancelled = sh.cancel.load(Ordering::SeqCst);
+        children.retain_mut(|child| {
+            if cancelled {
+                let _ = child.kill();
+            }
+            match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(status)) => { ok &= status.success(); false }
+                Err(_) => { ok = false; false }
+            }
+        });
+        if !children.is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     if sh.cancel.load(Ordering::SeqCst) {
         return Err("已取消".into());
     }
@@ -325,6 +340,9 @@ fn run_upload(host: &str, src: &Path, remote_dir: &str, sh: &Shared) -> Result<(
     let parent = src.parent().ok_or("无效的路径")?;
     let name = src.file_name().ok_or("无效的路径")?;
     sh.total.store(tar_estimate(src), Ordering::Relaxed);
+    if sh.cancel.load(Ordering::SeqCst) {
+        return Err("已取消".into());
+    }
     let mut tar = local_tar()
         .args(["-c", "-f", "-"])
         .args(TAR_FLAGS)
@@ -341,7 +359,11 @@ fn run_upload(host: &str, src: &Path, remote_dir: &str, sh: &Shared) -> Result<(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("无法运行 ssh：{e}"))?;
+        .map_err(|e| {
+            let _ = tar.kill();
+            let _ = tar.wait();
+            format!("无法运行 ssh：{e}")
+        })?;
     let (mut from, mut to) = (tar.stdout.take().unwrap(), ssh.stdin.take().unwrap());
     let errs = vec![("本机", drain(tar.stderr.take())), ("服务器", drain(ssh.stderr.take()))];
     sh.children.lock().unwrap().extend([tar, ssh]);
@@ -351,23 +373,27 @@ fn run_upload(host: &str, src: &Path, remote_dir: &str, sh: &Shared) -> Result<(
     finish(sh, errs, copy)
 }
 
-/// 目标文件夹里不重名的路径：name、name (1)、name (2)…
-pub fn unique_dest(dir: &Path, name: &str) -> PathBuf {
+/// 原子地保存为 name、name (1)、name (2)…，并发下载也不会覆盖已有内容。
+fn save_download(src: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
     let mut dest = dir.join(name);
     let mut n = 1;
-    while dest.exists() || dest.symlink_metadata().is_ok() {
-        dest = dir.join(format!("{name} ({n})"));
-        n += 1;
+    loop {
+        match renameat_with(CWD, src, CWD, &dest, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(dest),
+            Err(rustix::io::Errno::EXIST | rustix::io::Errno::NOTEMPTY) => {
+                dest = dir.join(format!("{name} ({n})"));
+                n += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    dest
 }
 
-fn run_download(host: &str, src: &str, dest_dir: &Path, id: usize, sh: &Shared) -> Result<PathBuf, String> {
+fn run_download(host: &str, src: &str, dest_dir: &Path, sh: &Shared) -> Result<PathBuf, String> {
     let src = src.trim_end_matches('/');
     let (parent, name) = (remote::parent(src), src.rsplit('/').next().unwrap_or("").to_string());
-    if name.is_empty() {
-        return Err("无效的路径".into());
-    }
+    remote::valid_name(&name)?;
     let item = sh_quote(&format!("./{name}"));
     let size_cmd = format!(
         "cd -- {} && find {item} -printf '%y %s\\n' | awk '{{ n += 512; if ($1 == \"f\") n += int(($2 + 511) / 512) * 512 }} END {{ print n + 1024 }}'",
@@ -376,37 +402,37 @@ fn run_download(host: &str, src: &str, dest_dir: &Path, id: usize, sh: &Shared) 
     if let Ok(out) = remote::run(host, &size_cmd) {
         sh.total.store(out.trim().parse().map(round_record).unwrap_or(0), Ordering::Relaxed);
     }
-    let tmp = dest_dir.join(format!(".lithium-{}-{id}.part", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("无法写入 {}：{e}", dest_dir.display()))?;
-    let result = (|| {
-        let mut ssh = ssh_cmd(host, &format!("cd -- {} && tar -c -f - {item}", sh_quote(&parent)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("无法运行 ssh：{e}"))?;
-        let mut tar = local_tar()
-            .args(["-x", "-f", "-", "-C"])
-            .arg(&tmp)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("无法运行 tar：{e}"))?;
-        let (mut from, mut to) = (ssh.stdout.take().unwrap(), tar.stdin.take().unwrap());
-        let errs = vec![("服务器", drain(ssh.stderr.take())), ("本机", drain(tar.stderr.take()))];
-        sh.children.lock().unwrap().extend([ssh, tar]);
-        let copy = pump_bytes(&mut from, &mut to, sh);
-        drop(to);
-        drop(from);
-        finish(sh, errs, copy)?;
-        let dest = unique_dest(dest_dir, &name);
-        std::fs::rename(tmp.join(&name), &dest).map_err(|e| format!("无法保存：{e}"))?;
-        Ok(dest)
-    })();
-    let _ = std::fs::remove_dir_all(&tmp);
-    result
+    if sh.cancel.load(Ordering::SeqCst) {
+        return Err("已取消".into());
+    }
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("无法写入 {}：{e}", dest_dir.display()))?;
+    let tmp = tempfile::Builder::new().prefix(".lithium-").tempdir_in(dest_dir).map_err(|e| format!("无法创建临时目录：{e}"))?;
+    let mut ssh = ssh_cmd(host, &format!("cd -- {} && tar -c -f - {item}", sh_quote(&parent)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法运行 ssh：{e}"))?;
+    let mut tar = local_tar()
+        .args(["-x", "-f", "-", "-C"])
+        .arg(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            let _ = ssh.kill();
+            let _ = ssh.wait();
+            format!("无法运行 tar：{e}")
+        })?;
+    let (mut from, mut to) = (ssh.stdout.take().unwrap(), tar.stdin.take().unwrap());
+    let errs = vec![("服务器", drain(ssh.stderr.take())), ("本机", drain(tar.stderr.take()))];
+    sh.children.lock().unwrap().extend([ssh, tar]);
+    let copy = pump_bytes(&mut from, &mut to, sh);
+    drop(to);
+    drop(from);
+    finish(sh, errs, copy)?;
+    save_download(&tmp.path().join(&name), dest_dir, &name).map_err(|e| format!("无法保存：{e}"))
 }
 
 // ==================================================================== 界面
@@ -566,10 +592,45 @@ mod tests {
         assert_eq!(tar_estimate(&dir), 10240);
         assert_eq!(round_record(10241), 20480);
         std::fs::write(dir.join("x"), "").unwrap();
-        assert_eq!(unique_dest(&dir, "x"), dir.join("x (1)"));
-        assert_eq!(unique_dest(&dir, "y"), dir.join("y"));
+        assert_eq!(save_download(&dir.join("sub/a.txt"), &dir, "x").unwrap(), dir.join("x (1)"));
+        assert_eq!(save_download(&dir.join("sub"), &dir, "y").unwrap(), dir.join("y"));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(remote_dir_expr("~"), "\"$HOME\"");
+    }
+
+    #[test]
+    fn concurrent_downloads_preserve_every_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::os::unix::fs::symlink("missing", dir.join("same")).unwrap();
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                s.spawn(move || {
+                    let src = dir.join(n.to_string());
+                    std::fs::write(&src, [n]).unwrap();
+                    save_download(&src, dir, "same").unwrap();
+                });
+            }
+        });
+        assert!(dir.join("same").is_symlink());
+        let mut bytes: Vec<_> = (1..=8).map(|n| std::fs::read(dir.join(format!("same ({n})"))).unwrap()[0]).collect();
+        bytes.sort_unstable();
+        assert_eq!(bytes, (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cancellation_while_waiting_for_process_exit() {
+        let sh = Arc::new(Shared::default());
+        sh.children.lock().unwrap().push(Command::new("/bin/sleep").arg("5").spawn().unwrap());
+        let worker = sh.clone();
+        let worker = std::thread::spawn(move || finish(&worker, vec![], Ok(())));
+        let start = Instant::now();
+        while !sh.children.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sh.cancel.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), Err("已取消".into()));
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 }
 
@@ -612,7 +673,7 @@ pub fn selftest(host: &str) {
     let down_dir = base.join("下载");
     std::fs::create_dir_all(&down_dir).unwrap();
     let t = Instant::now();
-    let down = run_download(host, &format!("{remote_dir}/上传 测试"), &down_dir, 1, &sh);
+    let down = run_download(host, &format!("{remote_dir}/上传 测试"), &down_dir, &sh);
     let secs = t.elapsed().as_secs_f64();
     let (done, total) = (sh.done.load(Ordering::Relaxed), sh.total.load(Ordering::Relaxed));
     println!("下载：{down:?} 用时 {secs:.2}s 传输 {done} 估算 {total}（误差 {:+}）", total as i64 - done as i64);
@@ -621,7 +682,7 @@ pub fn selftest(host: &str) {
         files(&src, &src, &mut a);
         files(dest, dest, &mut b);
         println!("比对：{} 个文件，内容{}", a.len(), if a == b { "完全一致" } else { "不一致！" });
-        let again = run_download(host, &format!("{remote_dir}/上传 测试"), &down_dir, 2, &Shared::default());
+        let again = run_download(host, &format!("{remote_dir}/上传 测试"), &down_dir, &Shared::default());
         println!("重名下载：{:?}", again.map(|p| p.file_name().unwrap().to_string_lossy().into_owned()));
     }
 

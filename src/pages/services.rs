@@ -47,23 +47,29 @@ impl Lithium {
 
     pub(crate) fn service_action(&mut self, action: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(unit) = self.session().and_then(|s| s.services.sel.clone()) else { return };
+        let Some(host) = self.current.clone() else { return };
         if !remote::valid_unit(&unit) {
             return;
         }
+        let prompt = format!("确定在 {host} 上对 {unit} 执行 {action}？");
         let go = move |app: &mut Lithium, cx: &mut Context<Lithium>| {
             app.notify_user(format!("正在执行 {action} {unit}…"), false);
             let u = unit.clone();
-            app.run(true, remote::systemctl_cmd(action, &unit), cx, Box::new(move |app, _, res, cx| {
+            app.run_on(host, true, remote::systemctl_cmd(action, &unit), None, cx, Box::new(move |app, host, res, cx| {
                 match res {
-                    Ok(_) => app.notify_user(format!("{u}：{action} 完成"), false),
-                    Err(e) => app.notify_user(format!("{u}：{e}"), true),
+                    Ok(_) => app.notify_user(format!("{host} / {u}：{action} 完成"), false),
+                    Err(e) => app.notify_user(format!("{host} / {u}：{e}"), true),
                 }
-                app.load_services(cx);
-                app.load_logs(u, cx);
+                if app.current.as_deref() == Some(host) {
+                    app.load_services(cx);
+                    app.load_logs(u, cx);
+                } else if let Some(s) = app.sessions.get_mut(host) {
+                    s.services.list = None;
+                }
             }));
         };
         if matches!(action, "stop" | "restart" | "disable") {
-            let rx = window.prompt(PromptLevel::Warning, &format!("确定对服务执行 {action}？"), None, &["确定", "取消"], cx);
+            let rx = window.prompt(PromptLevel::Warning, &prompt, None, &["确定", "取消"], cx);
             cx.spawn(async move |this, cx| {
                 if rx.await == Ok(0) {
                     this.update(cx, |app, cx| go(app, cx)).ok();

@@ -12,6 +12,8 @@ dirs = "7.0.0"
 futures = "0.3.34"
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 portable-pty = "0.9.0"
+rustix = { version = "1", features = ["fs"] }
+tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.0"

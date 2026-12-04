@@ -585,7 +585,6 @@ impl Lithium {
             DialogKind::Rename(old) => (format!("重命名「{old}」"), "重命名"),
             DialogKind::Forward => ("添加端口转发".to_string(), "转发"),
         };
-        let cwd = self.session().map(|s| s.files.cwd.clone()).unwrap_or_default();
         // 每次打开对话框都是新的输入框，用它的 id 让动画重新开始
         let seq = d.input.entity_id().as_u64() as usize;
         div()
@@ -616,8 +615,8 @@ impl Lithium {
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
                     .child(mono().text_color(theme::faint()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(match d.kind {
-                        DialogKind::Forward => format!("服务器：{}　本地端口留空时自动选择", self.current.clone().unwrap_or_default()),
-                        _ => format!("位置：{cwd}"),
+                        DialogKind::Forward => format!("服务器：{}　本地端口留空时自动选择", d.host),
+                        _ => format!("位置：{}:{}", d.host, d.cwd),
                     }))
                     .child(d.input.clone())
                     .child(

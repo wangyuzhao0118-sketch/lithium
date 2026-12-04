@@ -530,30 +530,30 @@ pub struct FileEntry {
 pub fn list_cmd(path: &str) -> String {
     let cd = cd_cmd(path);
     // %y 类型, %Y 链接目标类型
-    format!("{cd} && pwd && find . -mindepth 1 -maxdepth 1 -printf '%y\\t%Y\\t%s\\t%T@\\t%M\\t%f\\n'")
+    format!("{cd} && printf '%s\\0' \"$PWD\" && find . -mindepth 1 -maxdepth 1 -printf '%y\\t%Y\\t%s\\t%T@\\t%M\\t%f\\0'")
 }
 
 pub fn parse_ls(s: &str) -> (String, Vec<FileEntry>) {
-    let mut lines = s.lines();
+    let mut lines = s.split_terminator(if s.contains('\0') { '\0' } else { '\n' });
     let cwd = lines.next().unwrap_or("/").to_string();
     let mut v: Vec<FileEntry> = lines
         .filter_map(|l| {
-            let p: Vec<&str> = l.splitn(6, '\t').collect();
-            if p.len() < 6 {
-                return None;
-            }
-            let kind = p[0].chars().next().unwrap_or('f');
+            let mut fields = l.splitn(6, '\t');
+            let kind = fields.next()?.chars().next()?;
+            let target = fields.next()?;
+            let size = fields.next()?.parse().unwrap_or(0);
+            let mtime = fields.next()?.split('.').next()?.parse().unwrap_or(0);
             Some(FileEntry {
-                name: p[5].to_string(),
                 kind,
-                is_dir: kind == 'd' || (kind == 'l' && p[1] == "d"),
-                size: p[2].parse().unwrap_or(0),
-                mtime: p[3].split('.').next().and_then(|x| x.parse().ok()).unwrap_or(0),
-                mode: p[4].to_string(),
+                is_dir: kind == 'd' || (kind == 'l' && target == "d"),
+                size,
+                mtime,
+                mode: fields.next()?.to_string(),
+                name: fields.next()?.to_string(),
             })
         })
         .collect();
-    v.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    v.sort_by_cached_key(|f| (!f.is_dir, f.name.to_lowercase()));
     (cwd, v)
 }
 
@@ -801,6 +801,9 @@ mod tests {
         assert_eq!(f.len(), 7);
         assert!(f[..3].iter().all(|x| x.is_dir)); // 目录（含指向目录的链接）排在前面
         assert!(f.iter().any(|x| x.name == "backup 2024-11.tar.gz" && x.size == 104857600));
+        let (cwd, f) = parse_ls("/home/换\n行\0f\tf\t12\t10.5\t-rw-------\t一\n二\t三\r\0");
+        assert_eq!(cwd, "/home/换\n行");
+        assert_eq!(f[0].name, "一\n二\t三\r");
     }
 
     #[test]

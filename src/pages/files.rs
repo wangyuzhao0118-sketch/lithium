@@ -10,11 +10,28 @@ pub(crate) struct Files {
     pub(crate) sel: Option<String>,
     /// 读过目录了（第一次进入「文件」页时才读）
     pub(crate) loaded: bool,
+    request: u64,
+    pending_dir: Option<String>,
 }
 
 impl Default for Files {
     fn default() -> Self {
-        Files { cwd: "~".into(), list: vec![], sel: None, loaded: false }
+        Files { cwd: "~".into(), list: vec![], sel: None, loaded: false, request: 0, pending_dir: None }
+    }
+}
+
+impl Files {
+    fn begin_load(&mut self, path: String) -> u64 {
+        self.request += 1;
+        self.pending_dir = Some(path);
+        self.request
+    }
+
+    fn finish_load(&mut self, request: u64) -> bool {
+        if self.request != request {
+            return false;
+        }
+        self.pending_dir.take().is_some()
     }
 }
 
@@ -25,8 +42,14 @@ impl Lithium {
 
     /// 读取目录；`select` 为读取完成后要选中的文件名
     pub(crate) fn load_dir_select(&mut self, path: String, select: Option<String>, cx: &mut Context<Self>) {
-        self.run(false, remote::list_cmd(&path), cx, Box::new(move |app, host, res, cx| {
+        let Some(session) = self.session_mut() else { return };
+        let cmd = remote::list_cmd(&path);
+        let request = session.files.begin_load(path);
+        self.run(false, cmd, cx, Box::new(move |app, host, res, cx| {
             let Some(s) = app.sessions.get_mut(host) else { return };
+            if !s.files.finish_load(request) {
+                return;
+            }
             match res {
                 Ok(out) => {
                     let (cwd, files) = remote::parse_ls(&out);
@@ -60,6 +83,18 @@ impl Lithium {
         }));
     }
 
+    pub(crate) fn refresh_files_at(&mut self, host: &str, cwd: &str, select: Option<String>, cx: &mut Context<Self>) {
+        let Some(s) = self.sessions.get_mut(host) else { return };
+        if s.files.cwd != cwd || s.files.pending_dir.as_deref().is_some_and(|p| p != cwd) {
+            return;
+        }
+        if self.current.as_deref() == Some(host) {
+            self.load_dir_select(cwd.to_string(), select, cx);
+        } else {
+            s.files.loaded = false;
+        }
+    }
+
     pub(crate) fn selected_path(&self) -> Option<(String, bool)> {
         let s = self.session()?;
         let name = s.files.sel.as_ref()?;
@@ -76,6 +111,7 @@ impl Lithium {
 
     pub(crate) fn upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cwd) = self.session().map(|s| s.files.cwd.clone()) else { return };
+        let Some(host) = self.current.clone() else { return };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: true,
@@ -87,7 +123,12 @@ impl Lithium {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             window_handle
                 .update(cx, |_, window, cx| {
-                    this.update(cx, |app, cx| app.enqueue_upload(paths, cwd, window, cx)).ok();
+                    this.update(cx, |app, cx| {
+                        app.transfers.update(cx, |t, cx| t.upload(&host, paths, &cwd, cx));
+                        if app.current.as_deref() == Some(&host) {
+                            app.set_right_mode(RightMode::Transfer, window, cx);
+                        }
+                    }).ok();
                 })
                 .ok();
         })
@@ -112,33 +153,30 @@ impl Lithium {
             (Err(e), _) => self.notify_user(format!("「{}」传输失败：{e}", ev.name), true),
         }
         // 上传到当前正在看的目录时刷新文件列表
-        if ev.kind == transfer::Kind::Upload && self.current.as_deref() == Some(ev.host.as_str()) {
-            if let Some(cwd) = self.session().map(|s| s.files.cwd.clone()).filter(|c| *c == ev.remote_dir) {
-                let name = ev.name.clone();
-                self.load_dir_select(cwd, Some(name), cx);
-            }
+        if ev.kind == transfer::Kind::Upload {
+            self.refresh_files_at(&ev.host, &ev.remote_dir, Some(ev.name.clone()), cx);
         }
         cx.notify();
     }
 
     pub(crate) fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, is_dir)) = self.selected_path() else { return };
+        let Some(host) = self.current.clone() else { return };
+        let dir = remote::parent(&path);
         let detail = if is_dir { "将删除该文件夹及其中所有内容，此操作不可恢复。" } else { "此操作不可恢复。" };
-        let rx = window.prompt(PromptLevel::Critical, &format!("删除 {path}？"), Some(detail), &["删除", "取消"], cx);
+        let rx = window.prompt(PromptLevel::Critical, &format!("删除 {host}:{path}？"), Some(detail), &["删除", "取消"], cx);
         cx.spawn(async move |this, cx| {
             if rx.await != Ok(0) {
                 return;
             }
             this.update(cx, |app, cx| {
                 let cmd = format!("rm -rf -- {}", remote::sh_quote(&path));
-                app.run(false, cmd, cx, Box::new(|app, _, res, cx| {
+                app.run_on(host, false, cmd, None, cx, Box::new(move |app, host, res, cx| {
                     match res {
-                        Ok(_) => app.notify_user("已删除", false),
-                        Err(e) => app.notify_user(format!("删除失败：{e}"), true),
+                        Ok(_) => app.notify_user(format!("{host}：已删除"), false),
+                        Err(e) => app.notify_user(format!("{host}：删除失败：{e}"), true),
                     }
-                    if let Some(cwd) = app.session().map(|s| s.files.cwd.clone()) {
-                        app.load_dir(cwd, cx);
-                    }
+                    app.refresh_files_at(host, &dir, None, cx);
                 }));
             })
             .ok();
@@ -418,5 +456,23 @@ impl Lithium {
                     this.select_file(Some(name.clone()), cx);
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_replies_only_apply_to_the_latest_request() {
+        let mut files = Files::default();
+        let first = files.begin_load("/a".into());
+        let second = files.begin_load("/b".into());
+        let latest = files.begin_load("/a".into());
+        assert!(!files.finish_load(first));
+        assert_eq!(files.pending_dir.as_deref(), Some("/a"));
+        assert!(files.finish_load(latest));
+        assert!(!files.finish_load(second));
+        assert!(files.pending_dir.is_none());
     }
 }
